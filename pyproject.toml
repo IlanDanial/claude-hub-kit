@@ -1,0 +1,24 @@
+# Claude Hub runs from this checkout (python -m hub ...); it is not installed as a package.
+# Install its dependencies into the checkout's .venv with:
+#     .venv\Scripts\python.exe -m pip install -r requirements.txt
+# The dependency list below mirrors requirements.txt (tests/test_data_config_db.py checks it).
+[project]
+name = "claude-hub"
+version = "0.1.0"
+description = "A local hub for Claude Code on a Windows PC: watches and dispatches sessions across your Claude accounts"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+    "duckdb==2.0.0",
+    "fastapi>=0.167",
+    "uvicorn[standard]>=0.56",
+    "mcp>=2.3,<3",
+    "httpx>=0.29",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

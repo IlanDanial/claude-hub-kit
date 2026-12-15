@@ -1,0 +1,126 @@
+# Duet guard: sites a guarded session may not open in your real (logged-in) Chrome.
+# Read by guard.ps1 for mcp__claude-in-chrome__navigate, browser_batch navigate actions and
+# javascript_tool code. install.ps1 copies it next to the installed guard (admin-only folder).
+#
+# One entry per line, case-insensitive:
+#   example.com           blocks example.com and every subdomain (www., secure., ...)
+#   example.com/some/path blocks only URLs on that host (or a subdomain) whose path starts there
+# Blank lines and lines starting with # are ignored. Add your own bank, broker or payment sites.
+# Edit the copy in the repo, then run install.ps1 again (elevated); the installed copy is what
+# the guard reads.
+
+# ---- Banks and credit cards (US) ----
+chase.com
+bankofamerica.com
+bofa.com
+wellsfargo.com
+citi.com
+citibank.com
+usbank.com
+pnc.com
+truist.com
+capitalone.com
+tdbank.com
+td.com
+ally.com
+discover.com
+americanexpress.com
+amex.com
+citizensbank.com
+53.com
+key.com
+regions.com
+huntington.com
+mtb.com
+navyfederal.org
+usaa.com
+penfed.org
+sofi.com
+chime.com
+marcus.com
+synchrony.com
+mysynchrony.com
+barclaysus.com
+bmo.com
+santanderbank.com
+hsbc.com
+mercury.com
+brex.com
+ramp.com
+novo.co
+relayfi.com
+bluevine.com
+card.apple.com
+
+# ---- Payments and money transfer ----
+paypal.com
+paypal.me
+venmo.com
+cash.app
+zellepay.com
+zelle.com
+wise.com
+revolut.com
+westernunion.com
+moneygram.com
+remitly.com
+xoom.com
+dashboard.stripe.com
+connect.stripe.com
+squareup.com/dashboard
+app.squareup.com
+pay.google.com
+payments.google.com
+wallet.google.com
+pay.amazon.com
+klarna.com
+affirm.com
+afterpay.com
+directpay.irs.gov
+treasurydirect.gov
+
+# ---- Amazon checkout and payment pages (the rest of amazon.com stays open) ----
+amazon.com/gp/buy
+amazon.com/checkout
+amazon.com/gp/checkoutportal
+amazon.com/gp/cart/desktop/go-to-checkout
+amazon.com/cpe/yourpayments
+amazon.com/cpe/managepaymentmethods
+amazon.com/gp/wallet
+amazon.com/gp/payments
+amazon.com/gp/css/gc/payment
+
+# ---- Crypto exchanges and wallets ----
+coinbase.com
+binance.com
+binance.us
+kraken.com
+gemini.com
+crypto.com
+kucoin.com
+okx.com
+bybit.com
+bitstamp.net
+bitfinex.com
+uphold.com
+app.uniswap.org
+metamask.io
+
+# ---- Brokerages ----
+robinhood.com
+schwab.com
+fidelity.com
+vanguard.com
+etrade.com
+ibkr.com
+interactivebrokers.com
+webull.com
+tastytrade.com
+merrilledge.com
+wealthfront.com
+betterment.com
+public.com
+m1.com
+m1finance.com
+firstrade.com
+tradestation.com

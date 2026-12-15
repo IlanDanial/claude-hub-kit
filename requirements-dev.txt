@@ -1,0 +1,5 @@
+# Everything needed to run the tests: the runtime dependencies plus pytest.
+#     .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+#     .venv\Scripts\python.exe -m pytest -q
+-r requirements.txt
+pytest>=9

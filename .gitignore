@@ -1,0 +1,24 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Hub data. It normally lives in %USERPROFILE%\.claude-hub, outside this folder; these lines
+# keep a stray copy (tokens, transcripts index, logs) out of git.
+*.duckdb
+*.duckdb.wal
+*.db
+*.log
+config.json
+connector.json
+drive-reports.json
+
+# Backups that setup makes next to files it edits
+*.bak-hub-*
+
+# Working notes of build agents
+NOTES-*.md
+
+# Local Claude Code settings for this checkout
+.claude/settings.local.json
