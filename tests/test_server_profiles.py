@@ -29,6 +29,7 @@ from test_server_fakes import API_TOKEN, HOOK_SECRET, HOME, bearer, client, make
 
 from hub import cli, server
 from hub import config as hubconfig
+from hub.stamp import UNKNOWN_LINE
 
 LIVE_SID = "11111111-aaaa-bbbb-cccc-000000000001"
 TEAM_ALIAS = "hubteam"          # a profile alias, as config.json may set one
@@ -81,7 +82,7 @@ def test_lone_default_profile_end_to_end(tmp_path, mode, word, monkeypatch):
     r = c.post(f"/api/sessions/default/{LIVE_SID}/resume", json={"prompt": "go on"}, headers=h)
     assert r.status_code == 200 and r.json()["session_id"] == STUB_SID, r.text
     assert r.json()["attach"]["full_command"] == f"claude attach {STUB_BG}"
-    assert hub.lib.dispatch.calls[-1][:4] == ("resume", "default", LIVE_SID, "go on")
+    assert hub.lib.dispatch.calls[-1][:4] == ("resume", "default", LIVE_SID, UNKNOWN_LINE + "\ngo on")
     r = c.post(f"/api/sessions/default/{LIVE_SID}/restart-bypass", headers=h)
     assert r.status_code == 200 and r.json()["restarted"], r.text
     info = c.get(f"/api/sessions/default/{LIVE_SID}/control", headers=h).json()

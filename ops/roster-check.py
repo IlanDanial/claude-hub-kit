@@ -13,7 +13,8 @@ Ground truth, for every profile in config.json:
   * jobs/<id8>/state.json of background sessions (state, tempo, updatedAt only);
   * for a background session with no process: the time of the last real user prompt in
     its transcript (a `claude -p --resume` copy that ran after the job card was written
-    means the card no longer describes the session).
+    means the card no longer describes the session), and whether the same session id has a
+    newer job card or a live process under another profile (moved to that account).
 
 Checks (field by field): live, pid, kind, status, state, ui_state, needs_attention /
 attention_reason / ui_reason consistency, parked, send_via. Live-process fields can lag
@@ -164,6 +165,9 @@ def compare(rows: list[dict], facts: dict[str, dict], now: datetime) -> list[dic
                 continue        # out of the days window: fine
             if r is None:
                 continue
+            # closed through the hub (hub/closing.py) and no newer job card: rightly shown as ended
+            closed = _iso(r.get("closed_at"))
+            parked = t["parked"] and not (closed and (t["card_at"] is None or t["card_at"] <= closed + roster.CLOSE_SLACK))
             if bool(r.get("live")) != bool(lv):
                 bad(prof, sid, "live", r.get("live"), bool(lv),
                     "pid %s alive" % lv["pid"] if lv else "no live process", volatile=True)
@@ -193,14 +197,15 @@ def compare(rows: list[dict], facts: dict[str, dict], now: datetime) -> list[dic
                 bad(prof, sid, "attention_reason", r.get("attention_reason"), reason if ui == "needs_you" else None,
                     "must equal ui_reason")
             if not lv:
-                want = "needs_you" if t["parked"] else "ended"
+                want = "needs_you" if parked else "ended"
                 if ui != want:
-                    why = ("parked background job blocked on the user (card %s)" % t["card_at"]) if t["parked"] \
-                        else ("no process; job card %s%s" % (t["bg_state"] or "-",
-                              ", resumed since (prompt %s)" % t.get("last_prompt") if t.get("last_prompt") else ""))
+                    why = ("parked background job blocked on the user (card %s)" % t["card_at"]) if parked \
+                        else ("no process; job card %s%s%s" % (t["bg_state"] or "-",
+                              ", resumed since (prompt %s)" % t.get("last_prompt") if t.get("last_prompt") else "",
+                              ", moved to %s" % t["moved_to"] if t.get("moved_to") else ""))
                     bad(prof, sid, "ui_state", "%s(%s)" % (ui, reason) if reason else ui, want, why)
-                if "parked" in r and bool(r.get("parked")) != t["parked"]:
-                    bad(prof, sid, "parked", r.get("parked"), t["parked"], "background job card / transcript")
+                if "parked" in r and bool(r.get("parked")) != parked:
+                    bad(prof, sid, "parked", r.get("parked"), parked, "background job card / transcript")
                 if r.get("send_via") != "resume":
                     bad(prof, sid, "send_via", r.get("send_via"), "resume", "no live process")
                 if not t["is_bg"] and r.get("status") != "ended":
@@ -237,8 +242,23 @@ def fetch(url: str, token: str, days: int) -> list[dict]:
         return json.load(resp)
 
 
+def mark_moved(facts: dict[str, dict]) -> dict[str, dict]:
+    """A parked job whose session id has a newer job card or a live process under another
+    profile was moved to that account: its old card no longer waits on the user."""
+    for prof, sessions in facts.items():
+        for sid, t in sessions.items():
+            if sid == "_error" or not t.get("parked"):
+                continue
+            for other, theirs in facts.items():
+                o = theirs.get(sid) if other != prof else None
+                if o and (o.get("live") or (o.get("card_at") and t.get("card_at")
+                                            and o["card_at"] > t["card_at"] + CARD_SLACK)):
+                    t["parked"], t["moved_to"] = False, other
+    return facts
+
+
 def one_round(url, token, days, profiles):
-    facts = {p.id: truth(p) for p in profiles}
+    facts = mark_moved({p.id: truth(p) for p in profiles})
     rows = fetch(url, token, days)
     return compare(rows, facts, datetime.now(timezone.utc).replace(tzinfo=None)), facts, rows
 

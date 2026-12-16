@@ -11,9 +11,10 @@ The session queues the message like typed input. Claude Code may hold a message 
 another session for its user's approval instead (its cross-session rules; setup's `full`
 preset sets `crossSessionInbound: "accept"` in the profiles' settings for that reason).
 
-Session not live ("resume"): `claude -p --resume <id> <text>` under the session's
-profile (clean environment; CLAUDE_CONFIG_DIR set, or left unset for the standard folder),
-in the session's cwd, detached; its output goes to <data dir>/logs/.
+Session not live ("resume"): brought back the way hub_resume does it (hub.dispatch.resume: a
+live background session in the mode sessions get, auto or bypass with the Duet guard), with the
+message as its first prompt. Where dispatch falls back to a headless run (a folder the account
+doesn't trust), so does this. An account with `dispatch` false is not resumed.
 
 Live session without a registered endpoint: not sendable (view only).
 """
@@ -193,41 +194,13 @@ def _spawn(profile, args: list[str], cwd: str, log_name: str, cfg=None) -> subpr
         log.close()
 
 
-def _session_cwd(conn, profile_id, session_id) -> str | None:
-    row = conn.execute("SELECT cwd FROM sessions WHERE profile = ? AND session_id = ?",
-                       [profile_id, session_id]).fetchone()
-    if row and row[0]:
-        return row[0]
-    row = conn.execute("SELECT cwd FROM roster WHERE profile = ? AND session_id = ?",
-                       [profile_id, session_id]).fetchone()
-    return row[0] if row and row[0] else None
-
-
-def resume(conn, profile, session_id: str, text: str,
-           permission_mode: str = "auto", cfg=None) -> dict:
-    ok, why = logged_in(profile)
-    if not ok:
-        return {"ok": False, "via": "resume", "detail": _signed_out(profile, why)}
-    cwd = _session_cwd(conn, profile.id, session_id)
-    if not cwd or not os.path.isdir(cwd):
-        return {"ok": False, "via": "resume", "detail": "session folder not found"}
-    if permission_mode not in PERMISSION_MODES:
-        permission_mode = "default"
-    try:
-        proc = _spawn(profile, ["-p", "--resume", session_id, "--permission-mode",
-                                permission_mode, text], cwd, "resume-%s" % session_id[:8], cfg=cfg)
-    except OSError as exc:
-        return {"ok": False, "via": "resume", "detail": "cannot start claude: %s" % exc}
-    return {"ok": True, "via": "resume", "detail": "claude -p --resume started (pid %d)"
-            % proc.pid, "pid": proc.pid}
-
-
 # --------------------------------------------------------------------------------------
 # public API
 # --------------------------------------------------------------------------------------
 def send(conn, profile: str, session_id: str, text: str, *, cfg=None) -> dict:
-    """Deliver `text` to a session. Returns {ok, via, detail}. `cfg`: the hub's config
-    (default: config.json)."""
+    """Deliver `text` to a session. Returns {ok, via, detail}; after a resume also {mode,
+    permission_mode, mode_note, session_id (a new one when Claude Code continued it as a copy),
+    same_id, bg_id}. `cfg`: the hub's config (default: config.json)."""
     cfg = _cfg(cfg)
     prof = cfg.profile(profile)
     if prof is None:
@@ -251,7 +224,17 @@ def send(conn, profile: str, session_id: str, text: str, *, cfg=None) -> dict:
             return {"ok": False, "via": "none", "detail": "no endpoint token"}
         res = pipe_send(ep["socket_path"], ep["token"], text)
         return {"ok": res["ok"], "via": "pipe", "detail": res["detail"]}
-    return resume(conn, prof, session_id, text, cfg=cfg)
+    from . import dispatch
+    try:
+        res = dispatch.resume(conn, profile, session_id, text, cfg=cfg)
+    except dispatch.DispatchError as e:
+        return {"ok": False, "via": "resume", "detail": str(e)}
+    out = {"ok": bool(res.get("ok")), "via": "resume", "detail": res.get("detail"), "mode": res.get("mode"),
+           "permission_mode": res.get("permission_mode"), "mode_note": res.get("mode_note"),
+           "session_id": res.get("session_id")}
+    if res.get("ok"):
+        out.update(same_id=res.get("same_id"), bg_id=res.get("bg_id"))
+    return out
 
 
 def start(profile: str, cwd: str, prompt: str, permission_mode: str = "auto", *, cfg=None) -> dict:

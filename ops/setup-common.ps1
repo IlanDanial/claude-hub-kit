@@ -491,6 +491,22 @@ function Invoke-SetupScript {
     return (Invoke-SetupNative -Exe (Get-SetupPowerShell) -Arguments $all -Indent $Indent -Quiet:$Quiet)
 }
 
+function Start-SetupTask([string]$Name, [int]$Seconds = 15) {
+    # Start a scheduled task and wait until Windows really runs it. $false when it does not start
+    # within $Seconds: a task that runs only while you are signed in (setup registers them that
+    # way) does not run where there is no signed-in desktop session, for example over a remote
+    # shell, and Start-ScheduledTask says nothing about that. The caller then starts the script
+    # itself.
+    try { Start-ScheduledTask -TaskName $Name -ErrorAction Stop } catch { return $false }
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+        if ($task -and "$($task.State)" -eq 'Running') { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
 function Start-SetupHidden([string]$Script, [string]$HubDir = '') {
     # Start a supervisor script (ops\start-hub.ps1, ops\start-rc.ps1) with no window, the way its
     # scheduled task does. It keeps running after this window closes.

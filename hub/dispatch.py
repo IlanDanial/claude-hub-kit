@@ -86,6 +86,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config as hubconfig
+from . import stamp
 
 BYPASS = hubconfig.BYPASS
 MAX_PROMPT = 100_000
@@ -415,7 +416,8 @@ def job_state(profile, short: str) -> dict | None:
     if not isinstance(data, dict):
         return None
     return {k: data.get(k) for k in ("sessionId", "respawnFlags", "state", "name", "cwd", "daemonShort",
-                                     "detail", "tempo", "tokens", "updatedAt", "lastTerminalAt")}
+                                     "detail", "tempo", "tokens", "updatedAt", "lastTerminalAt",
+                                     "needs", "inFlight")}
 
 
 def job_status(profile_id: str, bg_id: str, cfg=None) -> dict | None:
@@ -801,15 +803,17 @@ def arg_units(text: str) -> int:
 
 
 def _spill(prompt: str, cfg=None) -> str:
-    """A prompt too long for a command line goes to a file the session is told to read."""
+    """A prompt too long for a command line goes to a file the session is told to read (the hub's
+    sender stamp, if it has one, stays in front)."""
     if arg_units(_prompt_arg(prompt)) <= MAX_ARG_PROMPT:
         return prompt
     cfg = cfg or hubconfig.load()
     d = Path(cfg.data_dir) / "dispatch" / "prompts"
     d.mkdir(parents=True, exist_ok=True)
     path = d / ("%s-%s.md" % (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), _uuid.uuid4().hex[:8]))
-    path.write_text(prompt, encoding="utf-8")
-    return "Your task is in the file %s. Read all of it first, then do it." % path
+    head, body = stamp.split(prompt)
+    path.write_text(body, encoding="utf-8")
+    return head + "Your task is in the file %s. Read all of it first, then do it." % path
 
 
 def busy_reason(row: dict) -> str | None:
@@ -1148,10 +1152,11 @@ def restart_bypass(conn, profile_id: str, session_id: str, *, cfg=None) -> dict:
 
 
 def stop_session(profile_id: str, *, bg_id: str | None = None, pid: int | None = None, remove: bool = False,
-                 session_id: str | None = None, proc_start=None, cfg=None) -> dict:
+                 session_id: str | None = None, proc_start=None, tree: bool = True, cfg=None) -> dict:
     """Stop a dispatched session: `claude stop` (+ `claude rm` with remove, which only takes it off
     the background list; the conversation stays resumable) or, for a headless one, its process
-    (and what it started; pass the launch result's proc_start so a reused pid is never hit).
+    (and, with `tree`, what it started; pass the launch result's proc_start so a reused pid is
+    never hit).
     With only `session_id`, the background id or live pid is looked up. A process that has
     already ended counts as stopped."""
     from . import roster
@@ -1180,6 +1185,6 @@ def stop_session(profile_id: str, *, bg_id: str | None = None, pid: int | None =
             proc_start = ((mine or files or [{}])[0]).get("procStart")
         if not roster.pid_alive(pid, proc_start):
             return {"ok": True, "detail": "pid %s has already ended" % pid}
-        ok = terminate_pid(pid, proc_start, tree=True)
+        ok = terminate_pid(pid, proc_start, tree=tree)
         return {"ok": ok, "detail": ("terminated pid %s" % pid) if ok else "pid %s is not a running claude.exe" % pid}
     return {"ok": False, "detail": "nothing to stop"}

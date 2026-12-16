@@ -372,7 +372,8 @@ def needs_you_items(conn, now_utc: datetime | None = None, clean=None,
             if not q and row is None:
                 continue                                # done, asked nothing: idle
             what = "Waiting for your answer"
-            needs = q or _line(row.get("attention_detail"), 220) or "waiting for your reply"
+            needs = (_line(clean(row["ask"]), 600) if row is not None and row.get("ask") else None) \
+                or q or _line(row.get("attention_detail"), 220) or "waiting for your reply"
         elif kind == "permission_prompt":
             q = None
             raw = questions.get((prof, sid))
@@ -415,7 +416,7 @@ def needs_you_items(conn, now_utc: datetime | None = None, clean=None,
             continue
         row = {k: (clean(v) if isinstance(v, str) else v) for k, v in row.items()}
         reason = state_words.reason_of(row)
-        needs = (_line(row.get("attention_detail"), 220)
+        needs = (_line(row.get("attention_detail"), 600 if row.get("ask") else 220)
                  or asked(row.get("last_text") if row.get("last_role") == "assistant" else None)
                  or reason or "waiting on you")
         items.append({"key": "session:%s:%s" % (prof, sid),

@@ -1,0 +1,69 @@
+# Clean install: the README's install and uninstall, run as a new standard Windows user on a
+# fresh GitHub-hosted Windows machine. What it proves and what it can't is in README.md
+# ("Tested on a clean Windows"); the steps are in .github/clean-install/run.ps1.
+name: clean install
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clean-install:
+    name: clean install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # README, Requirements: Python 3.12 or newer, installed already (setup never installs one).
+      # The runner image has Pythons installed for all users and registered in the registry, where
+      # setup looks; python.org's installer is used only if none of them is 3.12 or newer.
+      - name: Python 3.12 or newer, installed for all users
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Registered {
+            @(Get-ChildItem 'HKLM:\SOFTWARE\Python\PythonCore' -ErrorAction SilentlyContinue | ForEach-Object {
+              $ip = Get-ItemProperty -LiteralPath (Join-Path $_.PSPath 'InstallPath') -ErrorAction SilentlyContinue
+              $exe = "$($ip.ExecutablePath)"
+              if (-not $exe -and $ip) { $exe = Join-Path "$($ip.'(default)')" 'python.exe' }
+              [pscustomobject]@{ Tag = $_.PSChildName; Exe = $exe }
+            })
+          }
+          $ok = @(Get-Registered | Where-Object { $_.Tag -match '^3\.(1[2-9])$' -and (Test-Path -LiteralPath $_.Exe) })
+          if ($ok.Count -eq 0) {
+            $exe = Join-Path $env:RUNNER_TEMP 'python-3.12.10-amd64.exe'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile $exe
+            $p = Start-Process -FilePath $exe -ArgumentList '/quiet', 'InstallAllUsers=1', 'PrependPath=1', 'Include_test=0' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "the Python installer exited with $($p.ExitCode)" }
+            $ok = @(Get-Registered | Where-Object { $_.Tag -match '^3\.(1[2-9])$' -and (Test-Path -LiteralPath $_.Exe) })
+          }
+          if ($ok.Count -eq 0) { throw 'no Python 3.12 or newer is installed for all users' }
+          $ok | ForEach-Object { Write-Host "registered for all users: Python $($_.Tag) at $($_.Exe)"; & $_.Exe --version }
+
+      - name: Install, check and uninstall as a new standard user
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\clean-install\run.ps1
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clean-install-${{ matrix.os }}
+          path: |
+            C:\ci-clean-install\*.txt
+            C:\ci-clean-install\*.json
+            C:\ci-clean-install\*.log
+          if-no-files-found: ignore

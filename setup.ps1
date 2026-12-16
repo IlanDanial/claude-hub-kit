@@ -637,7 +637,11 @@ function Invoke-SetupMain {
             if ($tasksOk -and $state.installed.tasks) { $taskName = "$($state.installed.tasks.hub)" }
             $viaTask = $false
             if ($taskName) {
-                try { Start-ScheduledTask -TaskName $taskName -ErrorAction Stop; $viaTask = $true } catch { $viaTask = $false }
+                $viaTask = Start-SetupTask $taskName
+                if (-not $viaTask) {
+                    Write-SetupWarn "  The scheduled task $taskName did not start (Windows runs it only in a signed-in desktop"
+                    Write-SetupWarn '  session). Setup starts the hub itself now; the task starts it from your next sign-in on.'
+                }
             }
             if (-not $viaTask) { Start-SetupHidden (Join-Path $Root 'ops\start-hub.ps1') $hubDir }
             Write-Host '  Waiting for the hub ...'
@@ -655,9 +659,7 @@ function Invoke-SetupMain {
             $rcTask = ''
             if ($tasksOk -and $state.installed.tasks) { $rcTask = "$($state.installed.tasks.rc)" }
             $viaTask = $false
-            if ($rcTask) {
-                try { Start-ScheduledTask -TaskName $rcTask -ErrorAction Stop; $viaTask = $true } catch { $viaTask = $false }
-            }
+            if ($rcTask) { $viaTask = Start-SetupTask $rcTask }
             if (-not $viaTask) { Start-SetupHidden (Join-Path $Root 'ops\start-rc.ps1') $hubDir }
             Write-Host ('  The Remote Control servers are starting for: ' + ($rcNow -join ', '))
             Write-Host '  They connect once you have done the Claude Duet step below.'

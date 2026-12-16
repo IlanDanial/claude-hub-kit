@@ -61,6 +61,8 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from starlette.datastructures import Headers
 from starlette.staticfiles import StaticFiles
 
+from . import stamp
+
 log = logging.getLogger("hub.server")
 
 VERSION = "0.1.0"
@@ -1531,7 +1533,7 @@ def _check_prompt(prompt) -> str:
         raise BadRequest("prompt is required")
     if len(prompt) > MAX_PROMPT:
         raise BadRequest(f"prompt longer than {MAX_PROMPT} characters", 413)
-    return prompt
+    return stamp.neutralize(prompt)      # a first prompt is not stamped, so it must not imitate one
 
 
 def _check_model(body: dict) -> str | None:
@@ -2140,6 +2142,8 @@ def create_app(hub: Hub, *, background: bool = True) -> FastAPI:
         prompt = body.get("prompt")
         if prompt is not None and not isinstance(prompt, str):
             return hub.err(400, "prompt must be a string")
+        if isinstance(prompt, str) and prompt.strip():
+            prompt = await run_in_threadpool(_stamped, request, body, prompt.strip())
         if isinstance(prompt, str) and len(prompt) > MAX_PROMPT:
             return hub.err(413, "prompt too long")
         try:
@@ -2170,6 +2174,90 @@ def create_app(hub: Hub, *, background: bool = True) -> FastAPI:
             return hub.err(503, "the dispatcher (hub/dispatch.py) is not available")
         return await _session_action(dmod.restart_bypass, profile, session_id, cfg=hub.live_cfg)
 
+    def _stamped(request: Request, body: dict, text: str) -> str:
+        """`text` with the hub's own first line (hub/stamp.py): "From the user" only for a request
+        signed in with the UI's login cookie; an API-token request is named by the `sender` it
+        reports ({session_id, config_dir | profile}, like the board's callers) or is unknown."""
+        if request.scope.get("state", {}).get("auth") == "cookie":
+            return stamp.apply(stamp.UI_LINE, text)
+        sender = body.get("sender")
+        sid = sender.get("session_id") if isinstance(sender, dict) else None
+        prof = _caller(sender)[0] if isinstance(sid, str) and _SESSION_ID_RE.match(sid) else None
+        if hub.profile(prof) is None:
+            return stamp.apply(stamp.UNKNOWN_LINE, text)
+        row = _session_row(prof, sid) or {}
+        return stamp.apply(stamp.session_line(prof, sid, row.get("title") or row.get("name")), text)
+
+    def _close_many(request: Request, body: dict, items: list) -> list[dict]:
+        """hub.closing.close for each item, one after the other; one failure never stops the rest."""
+        requester = None
+        if request.scope.get("state", {}).get("auth") == "cookie":
+            by = "you, in the hub's interface"
+        else:
+            sender = body.get("sender")
+            sid = sender.get("session_id") if isinstance(sender, dict) else None
+            if isinstance(sid, str) and _SESSION_ID_RE.match(sid):
+                requester = (_caller(sender)[0], sid)
+                by = f"{requester[0] or 'unknown account'} session {sid[:8]}"
+            else:
+                by = "an unknown caller with the API token"
+        out = []
+        for it in items:
+            it = it if isinstance(it, dict) else {}
+            prof, sid = it.get("profile"), it.get("session_id")
+            if hub.profile(prof) is None or not isinstance(sid, str) or not _SESSION_ID_RE.match(sid):
+                out.append({"profile": prof, "session_id": sid, "result": "unknown", "ok": False, "warnings": [],
+                            "ask": None, "detail": "not a session id of a known account"})
+                continue
+            try:
+                res = hub.lib.closing.close(
+                    hub.cursor(), hub.live_cfg, prof, sid, by=by, requester=requester,
+                    confirm=body.get("confirm") is True, check=body.get("check") is True, seen=it.get("seen"),
+                    jobs=hub.jobs_mod(), write=hub.write, end_board=hub.board_session_end)
+            except Exception as e:
+                _safe_rollback(hub.cursor())
+                log.warning("closing %s/%s failed: %s: %s", prof, sid[:8], type(e).__name__,
+                            hub.redactor.text(str(e))[:200])
+                res = {"profile": prof, "session_id": sid, "result": "failed", "ok": False, "warnings": [],
+                       "ask": None, "detail": f"{type(e).__name__}: {str(e)[:200]}"}
+            if res["result"] == "closed":
+                log.info("closed session %s/%s, asked by %s; it was %s; %s%s", prof, sid[:8], by, res.get("state"),
+                         hub.redactor.text(str(res["detail"])),
+                         "; its ask: " + hub.redactor.text(" ".join(str(res["ask"]).split()))[:600] if res.get("ask") else "")
+                hub.bus.publish("sessions", {"changed": [{"profile": prof, "session_id": sid, "state": "ended"}]})
+            elif res["result"] == "failed":
+                log.warning("session %s/%s not closed (asked by %s): %s", prof, sid[:8], by,
+                            hub.redactor.text(str(res["detail"]))[:300])
+            out.append(res)
+        return out
+
+    @app.post("/api/sessions/close")
+    async def sessions_close(request: Request):
+        """Close several sessions: {sessions: [{profile, session_id, seen?}], confirm, check, sender}.
+        Each is handled and reported on its own (hub/closing.py); `check` only says what closing
+        would do; without `confirm` a session that has something pending is returned, not closed."""
+        body = await _json_body(request)
+        items = body.get("sessions")
+        if not isinstance(items, list) or not 0 < len(items) <= 100:
+            return hub.err(400, "sessions must be a list of 1 to 100 {profile, session_id}")
+        res = await run_in_threadpool(_close_many, request, body, items)
+        return hub.out({"results": res, "closed": sum(r["result"] == "closed" for r in res)})
+
+    @app.post("/api/sessions/{profile}/{session_id}/close")
+    async def session_close(profile: str, session_id: str, request: Request):
+        """Close one session: {confirm, check, seen, sender}. 409 when it needs `confirm` or is refused."""
+        bad = _sess_args(profile, session_id)
+        if bad is not None:
+            return bad
+        body = await _json_body(request)
+        res = (await run_in_threadpool(_close_many, request, body, [
+            {"profile": profile, "session_id": session_id, "seen": body.get("seen")}]))[0]
+        if not res["ok"] and not body.get("check") is True:
+            res["error"] = res["detail"]
+        status = 200 if res["ok"] or body.get("check") is True else \
+            {"unknown": 404, "failed": 502}.get(res["result"], 409)
+        return hub.out(res, status)
+
     @app.post("/api/sessions/{profile}/{session_id}/send")
     async def send(profile: str, session_id: str, request: Request):
         if hub.profile(profile) is None or not _SESSION_ID_RE.match(session_id):
@@ -2178,6 +2266,7 @@ def create_app(hub: Hub, *, background: bool = True) -> FastAPI:
         text = body.get("text")
         if not isinstance(text, str) or not text.strip():
             return hub.err(400, "text is required")
+        text = await run_in_threadpool(_stamped, request, body, text)
         if len(text) > 100_000:
             return hub.err(413, "text too long")
 
@@ -2192,11 +2281,12 @@ def create_app(hub: Hub, *, background: bool = True) -> FastAPI:
             return hub.err(502, f"send failed: {type(e).__name__}: {str(e)[:200]}")
         hub.bus.publish("sent", {"profile": profile, "session_id": session_id, "ok": res.get("ok"),
                                  "via": res.get("via")})
+        res["text"] = text                  # as delivered: the UI matches its pending bubble on it
         if not res.get("ok"):
             res.setdefault("error", str(res.get("detail") or "not delivered"))
             if res.get("via") != "pipe" and hub.logged_in(profile) is False:
                 res["error"] += (f" (the '{profile}' account's Claude CLI is not signed in on this PC, "
-                                 "so a headless resume cannot work)")
+                                 "so it cannot be resumed)")
         return hub.out(res, 200 if res.get("ok") else 502)
 
     @app.get("/api/cwds")

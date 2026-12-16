@@ -265,6 +265,8 @@ def test_app_uses_the_same_state_and_reason_words():
         assert k in pairs and k in sw.REASONS
     assert "stateOf = (r) => r.ui_state ||" in js
     assert "long_turn_done: 'Long turn ended'" in js and "Finished a long turn" not in js
+    # an idle row's note ("holds task #49") on the list card and in the session header
+    assert "esc(r.ui_note)" in js and "esc(s.ui_note)" in js
 
 
 # =========================================================================== 2. CLAUDE_HUB_LIVE=1

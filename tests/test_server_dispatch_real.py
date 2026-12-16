@@ -28,6 +28,7 @@ import pytest
 from test_server_fakes import FakeCapacity, FakeConfig, FakeIngest, FakeMessaging, FakeSearch, bearer, client, make_cfg
 
 from hub import server
+from hub.stamp import UNKNOWN_LINE
 
 CREATED_BY = "test-surfaces"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

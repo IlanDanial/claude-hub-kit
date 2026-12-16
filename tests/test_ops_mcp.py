@@ -205,7 +205,9 @@ def test_transcript_escapes_path(hub):
     assert hub.calls[-1]["path"].startswith("/api/sessions/team/..%2Fx%20y/")
 
 
-def test_send(hub):
+def test_send(hub, monkeypatch):
+    monkeypatch.setattr(ms, "_claude_ancestor", lambda: None)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)     # who is calling: test_send_resume.py
     out = call("hub_send", {"profile": "personal", "session_id": "s-live", "text": "run the tests"})
     c = hub.calls[-1]
     assert (c["method"], c["path"], c["body"]) == ("POST", "/api/sessions/personal/s-live/send", {"text": "run the tests"})
@@ -531,7 +533,9 @@ def test_resume_restart_and_start_tools(dhub, tmp_path):
     # the account's alias command when config.json has one ...
     assert f"Resumed team session {STUB_SID} live in auto mode." in out and "new id" in out
     assert f"`{team_alias} attach {STUB_BG}`" in out
-    assert dhub.dispatch.calls[-1][:4] == ("resume", "team", LIVE, "carry on")
+    prompt = dhub.dispatch.calls[-1][3]
+    assert dhub.dispatch.calls[-1][:3] == ("resume", "team", LIVE)
+    assert prompt.startswith("[Claude Hub] From another session, ") and prompt.endswith("\ncarry on")
     with pytest.raises(ToolError, match="already running"):
         call("hub_resume", {"profile": "team", "session_id": BUSY_SID})
     out = call("hub_restart_bypass", {"profile": "team", "session_id": LIVE})
@@ -700,7 +704,7 @@ def test_stdio_server_words_its_tools_from_config_json(tmp_path):
 def test_engine_tool_is_gone():
     names = {t.name for t in asyncio.run(ms.mcp.list_tools())}
     assert "hub_engine" not in names and "hub_engine" not in ms.TOOL_NAMES and not hasattr(ms, "hub_engine")
-    assert len(names) == len(ms.TOOL_NAMES) == 22
+    assert len(names) == len(ms.TOOL_NAMES) == 23
     for name, d in _descriptions(ms.mcp).items():
         assert "engine" not in d.lower(), name
     assert "engine" not in ms.INSTRUCTIONS.lower()

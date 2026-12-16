@@ -320,11 +320,19 @@ def cmd_search(args) -> int:
     return 0
 
 
+def _sender() -> dict:
+    """{"sender": the Claude session running this command} for the hub's first line on a message;
+    {} outside a session."""
+    import os
+    sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+    return {"sender": {"session_id": sid, "config_dir": os.environ.get("CLAUDE_CONFIG_DIR", "")}} if sid else {}
+
+
 def cmd_send(args) -> int:
     cfg = _cfg()
     text = " ".join(args.text)
     res = _api(cfg, "POST", f"/api/sessions/{urllib.parse.quote(args.profile)}/{urllib.parse.quote(args.session_id)}/send",
-               {"text": text})
+               {"text": text, **_sender()}, timeout=120)
     print(f"sent via {res.get('via')}" + (f": {res.get('detail')}" if res.get("detail") else ""))
     return 0 if res.get("ok") else 1
 
@@ -511,8 +519,8 @@ def cmd_cancel(args) -> int:
 def cmd_resume(args) -> int:
     cfg = _cfg()
     text = " ".join(args.message or []).strip()
-    res = _api(cfg, "POST", _sess_path(args.profile, args.session_id, "resume"), {"prompt": text} if text else {},
-               timeout=120)
+    res = _api(cfg, "POST", _sess_path(args.profile, args.session_id, "resume"),
+               {"prompt": text, **_sender()} if text else {}, timeout=120)
     if args.json:
         _print_json(res)
         return 0
@@ -533,6 +541,25 @@ def cmd_restart(args) -> int:
     if _attach(res):
         print(_attach(res))
     return 0 if res.get("ok") else 1
+
+
+def cmd_close(args) -> int:
+    from hub import state_words
+    refs = [a.partition("/")[::2] for a in args.sessions]
+    if len(args.sessions) == 2 and "/" not in "".join(args.sessions):
+        refs = [tuple(args.sessions)]               # `close work <id>`, like resume and send
+    res = _api(_cfg(), "POST", "/api/sessions/close", {
+        "sessions": [{"profile": p, "session_id": s} for p, s in refs], "confirm": bool(args.confirm), **_sender()},
+        timeout=60 + 30 * len(refs))
+    rows = res.get("results") or []
+    if args.json:
+        _print_json(res)
+    else:
+        for r in rows:
+            print(state_words.close_line(r))
+        if any(r.get("result") == "needs_confirm" for r in rows):
+            print("(add --confirm to close those anyway)")
+    return 0 if all(r.get("ok") for r in rows) else 1
 
 
 def cmd_pauses(args) -> int:
@@ -706,6 +733,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("session_id")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_restart)
+
+    s = sub.add_parser("close", help="close sessions: end the process, show them as ended (they stay resumable)")
+    s.add_argument("sessions", nargs="+", metavar="PROFILE/SESSION_ID", help="one or more (or: PROFILE SESSION_ID)")
+    s.add_argument("--confirm", action="store_true", help="also close those that work, wait for an answer or hold claims")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_close)
 
     s = sub.add_parser("pauses", help="accounts paused by a usage limit (no new jobs start there)")
     s.add_argument("--unpause", metavar="PROFILE", help="lift the pause on this account")

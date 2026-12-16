@@ -1,7 +1,14 @@
 # Claude Hub
 
+[![clean install](https://github.com/IlanDanial/claude-hub-kit/actions/workflows/clean-install.yml/badge.svg)](https://github.com/IlanDanial/claude-hub-kit/actions/workflows/clean-install.yml)
+
 One place to see and steer every Claude Code session on your Windows PC, across all your Claude
 accounts.
+
+![Claude Hub's web app on a phone and at desktop width: sessions by account with their states, a "needs you" row with the question it asks, closing a session, and the coordination board](docs/demo.gif)
+
+*The demo runs a throwaway hub with made-up sessions. The clean-install badge is explained under
+[Tested on a clean Windows](#tested-on-a-clean-windows).*
 
 - **It sees every session.** Terminal sessions, background sessions and desktop-app sessions, of
   every account on the PC: what each one is doing, which ones wait for you, and the full
@@ -131,6 +138,37 @@ Take the trial off again with the same home folder:
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -HomeDir C:\Users\alex\hub-trial -Purge
 ```
 
+### Tested on a clean Windows
+
+A GitHub Actions workflow ([.github/workflows/clean-install.yml](.github/workflows/clean-install.yml))
+follows this README on a fresh GitHub-hosted Windows machine at every change to `main`. It
+creates a new standard Windows user (not an administrator, a random password made in the job)
+and, as that user:
+
+1. copies this folder into the user's home ([Install](#install), step 1);
+2. runs `powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Preset careful -Duet none -Yes`
+   (`-Yes` because nobody can answer in CI);
+3. checks that `hub.setup doctor` finds nothing missing, `hub status` answers, the web app's page
+   and `/api/health` answer on port 8787, the `ClaudeHub` task is registered for that user to
+   start at sign-in, the hub runs as that user, and the hub's hooks are in the user's
+   `settings.json`;
+4. runs `uninstall.ps1 -Yes` and checks that the task, the hub and its hooks are gone and the
+   data folder stays, then `uninstall.ps1 -Yes -Purge` and checks that the data folder is gone.
+
+What it does not prove:
+
+- **Claude Code is not installed.** CI cannot sign in to Claude, so a stand-in for the `claude`
+  command is put where Claude Code's installer puts it. It answers `--version`, `auth status`
+  (signed in) and `agents` (no sessions) and does nothing else. So the test does not show that
+  real sessions report to the hub, that the `claude-hub` tools work in a session, or that
+  `claude mcp add` succeeds for real; it only checks that setup and uninstall call it.
+- **Nobody signs in to Windows at the desktop**, so the task never runs at sign-in. Setup sees
+  that the task did not start and starts the hub itself, as it does over a remote shell.
+- **Windows Server**, not Windows 10 or 11: the runners are Windows Server 2025 and 2022 with the
+  Python the runner image has installed for all users (3.12 and newer).
+- Not tested there: the `full` preset (the guard and its administrator prompt), Claude Duet,
+  Google Drive reports, Tailscale and the phone.
+
 ## First steps
 
 1. **Set a passcode** for the web app. Do this yourself, at the PC:
@@ -164,7 +202,7 @@ The first start reads your whole Claude Code history. Search fills in as that go
 
 | Tab | What you do there |
 |---|---|
-| Sessions | See every session by account, with its state: working, needs you, idle or ended. Open one to read it, send it a message, or bring an ended one back. |
+| Sessions | See every session by account, with its state: working, needs you (with what it asks), idle or ended. Open one to read it, send it a message, or bring an ended one back. Close the ones you are done with, one by one or several at once with Select; the hub asks first when one is still working or waiting for an answer, and a closed session can be resumed later. |
 | Dispatch | Start work: pick an account and a folder, type the prompt, and run it now, later or on a schedule. See the queue and the results. |
 | Search | Find where something was discussed, across all sessions and accounts. |
 | Alerts | Everything that waits for you: permission prompts, questions, failed turns, failed jobs. |
@@ -181,6 +219,7 @@ Run these from this folder:
 .venv\Scripts\python.exe -m hub alerts --unread              # what is waiting
 .venv\Scripts\python.exe -m hub search tailscale serve       # find where something was discussed
 .venv\Scripts\python.exe -m hub send default <session_id> "run the tests again"
+.venv\Scripts\python.exe -m hub close default <session_id>     # end a session you are done with
 .venv\Scripts\python.exe -m hub dispatch default C:\Users\alex\projects\project-alpha "update the changelog" --when tonight
 .venv\Scripts\python.exe -m hub jobs                         # the queue and its results
 .venv\Scripts\python.exe -m hub capacity                     # how many more sessions fit in memory
@@ -188,6 +227,11 @@ Run these from this folder:
 
 `default` is the name of your account's profile; setup shows the names it found. The full list
 of commands is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#command-line).
+
+A message you send to a session that is no longer running brings it back as a live background
+session with your message, in the mode the hub starts sessions in. Every message the hub delivers
+starts with one line that says who sent it (you in the app, another session, or the job queue),
+because Claude Code itself shows all of them as coming from another session.
 
 ### From any Claude session
 

@@ -653,10 +653,11 @@ def build(cfg: ConnectorConfig, store: Store, audit: Audit, hub: HubAPI, account
     # ------------------------------------------------------------------ act
 
     @tool("hub_send", ACTION, description=(
-        "Send a message to a Claude Code session on the PC, as if the user typed it there: a live session gets it "
-        "at once through its messaging pipe; an ended one is resumed headless with the message (hub_resume brings "
-        "one back live instead). Use it to steer, answer or follow up on any session or dispatched job. Get "
-        "`account` and `session_id` from hub_sessions or hub_jobs."))
+        "Send a message to a Claude Code session on the PC (the hub puts a first line in front that says it was "
+        "not typed in the hub's interface): a live session gets it at once through its messaging pipe; an ended "
+        "one is brought back with it as a live background session in the hub's permission mode, like hub_resume. "
+        "Use it to steer, answer or follow up on any session or dispatched job. Get `account` and `session_id` "
+        "from hub_sessions or hub_jobs."))
     async def hub_send(account: str, session_id: str, text: str) -> str:
         profile = (account or "").strip().lower()
         sid = need_session(session_id)

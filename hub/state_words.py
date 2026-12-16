@@ -31,6 +31,7 @@ from collections import Counter
 # ---- the canonical field (data side: hub/roster.py list_sessions, NOTES-ROSTER.md) -------
 # ui_state   working | needs_you | idle | ended, on every /api/sessions and list_sessions row
 # ui_reason  why a needs_you session waits (null otherwise); attention_reason is the same value
+# ui_note    what an idle session still holds on the board ("holds task #49"; null otherwise)
 # live       its process is alive; parked = a background session with no process whose job
 #            waits on the user (the only non-live row that can be needs_you)
 # `derive_state` is only for rows from a hub that predates ui_state (an old hub process still
@@ -99,12 +100,14 @@ def reason_of(row: dict) -> str | None:
 
 
 def state_text(row: dict) -> str:
-    """'working' | 'needs you (permission prompt)' | 'idle' | 'ended'."""
+    """'working' | 'needs you (permission prompt)' | 'idle' | 'idle (holds task #49)' | 'ended'."""
     st = state_of(row)
     word = WORDS[st]
     if st == "needs_you":
         r = reason_of(row)
         return "%s (%s)" % (word, r) if r else word
+    if st == "idle" and row.get("ui_note"):
+        return "%s (%s)" % (word, row["ui_note"])
     return word
 
 
@@ -213,10 +216,22 @@ def session_line(r: dict, who: str = "you") -> list[str]:
         r.get("profile") or "?", title, " | ".join(bits), r.get("last_activity") or "?",
         r.get("cwd") or "?", r.get("session_id"))]
     if state_of(r) == "needs_you" and r.get("attention_detail"):
-        out.append("    needs %s: %s" % (who, _one_line(r["attention_detail"], 200)))
+        out.append("    needs %s: %s" % (who, _one_line(r["attention_detail"], 600 if r.get("ask") else 200)))
     if r.get("last_text"):
         out.append("    last: %s" % _one_line(r["last_text"], 200))
     return out
+
+
+def close_line(r: dict) -> str:
+    """One session's answer from POST /api/sessions/close as text (the MCP tool and the CLI)."""
+    who = "%s %s \"%s\"" % (r.get("profile") or "?", _short(r.get("session_id")), _one_line(r.get("title") or "?", 80))
+    res = r.get("result")
+    if res == "needs_confirm":
+        out = "- NOT closed, needs confirm: %s: %s." % (
+            who, "; ".join(str(w.get("text")) for w in r.get("warnings") or []) or r.get("detail"))
+        return out + ("\n    its ask: %s" % _one_line(r["ask"], 600) if r.get("ask") else "")
+    word = {"closed": "Closed", "already_ended": "Already ended"}.get(res, "NOT closed (%s)" % (res or "?"))
+    return "- %s: %s: %s" % (word, who, r.get("detail") or "")
 
 
 def format_session_list(rows, days: int, *, profile: str | None = None, live_only: bool = False,

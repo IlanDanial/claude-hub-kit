@@ -124,7 +124,22 @@ surface (web app, tools, digest, Drive reports) uses the same four words:
 | ended | its process is gone; the conversation can be resumed |
 
 Only "ended" means the process is gone. A reply that finished is a turn that ended, not a session
-that ended. Each session also says how the hub can reach it:
+that ended. A few details sharpen the four words:
+
+- A process waiting on a tool approval (its session file's `waitingFor`, or a background job card
+  that asks "approve ...") is "needs you (permission prompt)".
+- When a background job's card says what it needs, that text is the session's `ask` and is shown
+  in full on its "needs you" row (and in the digest and the Drive reports) instead of its last
+  message.
+- A parked job (a background session with no process whose card still waits on you) stops
+  counting as "needs you" once the conversation was opened under another account after the
+  card, or its transcript has a newer prompt. A housekeeping line written when the worker is
+  retired is not a prompt.
+- An idle session that holds active board tasks or leases says so (`ui_note`, "holds task #3").
+- A session closed through the hub shows as ended with `closed_at` set (see
+  [Closing a session](#closing-a-session-hubclosingpy)).
+
+Each session also says how the hub can reach it:
 
 | `send_via` | Meaning |
 |---|---|
@@ -169,12 +184,30 @@ missing, search scans the messages instead.
   token. The hub connects, writes one line that carries the token and one line that carries the
   message, and closes. The session receives the text as a message from another of your sessions,
   not as typed input, and acts on it under its own permission mode.
-- **Session that is not running.** The hub runs
-  `claude -p --resume <id> --permission-mode auto "<text>"` under the session's profile, in its
-  folder, detached. That is always `auto` mode, whatever the preset. Output goes to the `logs`
-  folder.
+- **Session that is not running.** The hub brings it back the way **Resume** does (see
+  [Dispatcher](#dispatcher)), with the message as its first prompt: a live background session in
+  the hub's permission mode (`auto`, or `bypassPermissions` with the guard). Claude Code sometimes
+  continues it as a copy with a new id; the answer (`session_id`) says which. In a folder the
+  account has not trusted it falls back to a one-off headless run, like any dispatch. A profile
+  with `dispatch: false` is not resumed.
 
 Pipe tokens are stored in the database and are never returned by the API or written to a log.
+
+**Who sent it.** Claude Code labels every message that arrives through a pipe as coming from
+another session, whoever sent it. So the hub writes the first line of every message it delivers
+to an existing session (a send, or a resume with a message), in `hub\stamp.py`:
+
+| First line | When |
+|---|---|
+| `[Claude Hub] From the user, typed in the hub's own interface.` | the web app (its login cookie) |
+| `[Claude Hub] From another session, not typed in the hub's interface: <profile> <id8> ("<title>").` | a caller with the API token that names itself (`sender`: `{session_id, config_dir}` or `{session_id, profile}`); the MCP tools and the command line do this |
+| `[Claude Hub] From an unknown session, not typed in the hub's interface.` | the API token without a `sender` it can check |
+| `[Claude Hub] Automatic message from the hub's job queue.` | the queue's "the usage limit has reset, continue" message |
+
+No sender can choose that line. A line in the sender's own text that imitates it (any case,
+spacing, brackets, invisible characters or look-alike letters) is prefixed with
+`(sender's text, not a hub stamp)`. The first prompt of a session or job the hub starts gets no
+stamp; an imitation in it is marked the same way.
 
 A session in bypass mode can hold such a message for your approval instead of acting on it. See
 [SECURITY.md](SECURITY.md#the-two-presets) for the setting that changes this.
@@ -215,6 +248,28 @@ hub's permission mode. It stops the session while it is idle and resumes it as a
 refused while the session is busy or shows a prompt, in a folder the account has not trusted,
 and for sessions that another program hosts (a Remote Control server, the desktop app, a program
 built on the Agent SDK).
+
+### Closing a session (`hub\closing.py`)
+
+**Close** ends a session you are done with: the app's Close button (one session, or several with
+Select), `POST /api/sessions/close`, `hub_close_session` and `python -m hub close`. Nothing is
+deleted: the transcript and the background job's files stay, and Resume brings it back.
+
+- **What is ended.** A background session: `claude stop <id8>`. A terminal session: exactly its
+  `claude.exe` (pid and start time checked against its session file right before), not its
+  terminal window, which stays open at the shell prompt. A parked background job has no process:
+  only the marker below. Sessions whose process another program owns (the desktop app, a Remote
+  Control server, an SDK program, another `claude.exe`) are refused.
+- **Confirmation.** Without `confirm`, a session that is working, has just been sent a message,
+  has background tasks pending, waits for an answer (its ask is shown), holds board claims or
+  tasks, or runs a job is not closed: the answer lists why. `check` only reports what closing
+  would do. With `seen` (the fingerprint `check` returned), a confirmation covers only what was
+  shown: anything new asks again. A session can never close itself.
+- **Afterwards.** Its open needs-you alerts are resolved, its board claims released, its open
+  tasks cancelled and its running job cancelled (a repeating job stops repeating). A marker in
+  the database (`closed_sessions`) shows it as ended, with the tag "closed", until something
+  newer happens in it: a new prompt, a newer job card or a process started later brings it back
+  with its real state.
 
 ### Job queue (`hub\jobs.py`)
 
@@ -484,9 +539,11 @@ are dropped and known secret values are replaced.
 | `GET /api/sessions?days=7` | the roster |
 | `GET /api/sessions/{profile}/{id}/transcript?limit=&before=` | the messages of one session |
 | `GET /api/sessions/{profile}/{id}/control` | what the hub can do with this session, and its permission mode |
-| `POST /api/sessions/{profile}/{id}/send` `{text}` | message a session |
-| `POST /api/sessions/{profile}/{id}/resume` `{prompt?}` | bring an ended session back |
+| `POST /api/sessions/{profile}/{id}/send` `{text, sender?}` | message a session (stamped with who sent it; an ended one is resumed with it) |
+| `POST /api/sessions/{profile}/{id}/resume` `{prompt?, sender?}` | bring an ended session back |
 | `POST /api/sessions/{profile}/{id}/restart-bypass` | restart an idle running session so the hub can message it |
+| `POST /api/sessions/close` `{sessions: [{profile, session_id, seen?}], confirm?, check?, sender?}` | close up to 100 sessions, each reported on its own (see [Closing a session](#closing-a-session-hubclosingpy)) |
+| `POST /api/sessions/{profile}/{id}/close` `{confirm?, check?, seen?, sender?}` | close one session; 409 when it needs `confirm` or is refused |
 | `POST /api/sessions/new` `{profile, cwd, prompt, title?, model?}` | start a session now |
 | `GET /api/dispatch` | what the Dispatch screen needs: accounts, pauses, capacity |
 | `POST /api/dispatch` `{profile, cwd, prompt, title?, when?, recurrence?, priority?, max_runtime_min?, retries?, model?}` | queue a job |
@@ -529,6 +586,7 @@ Server name: `claude-hub`. In a session the tools appear as `mcp__claude-hub__<n
 | `hub_job_cancel(job_id, stop_session)` | cancel a job |
 | `hub_resume(profile, session_id, prompt)` | bring an ended session back |
 | `hub_restart_bypass(profile, session_id)` | restart an idle running session so the hub can message it |
+| `hub_close_session(profile, session_id, sessions, confirm)` | close sessions the user is done with (they stay resumable) |
 | `hub_pauses(unpause)` | accounts paused by a usage limit; lift a pause |
 | `hub_ack_alerts(alert_ids, ack_all)` | mark alerts as read |
 | `hub_board(recent_hours)` | the coordination board |
@@ -562,6 +620,7 @@ Run from the repository folder: `.venv\Scripts\python.exe -m hub <command>`.
 | `cancel <job_id> [--stop-session]` | cancel a job |
 | `resume <profile> <session_id> [message]` | bring an ended session back |
 | `restart <profile> <session_id>` | restart an idle running session so the hub can message it |
+| `close <profile>/<session_id>... [--confirm] [--json]` (or `close <profile> <session_id>`) | close sessions: end the process, show them as ended (they stay resumable); `--confirm` also closes those that work, wait for an answer or hold claims |
 | `pauses [--unpause PROFILE]` | paused accounts |
 | `board [--recent 12] [--json]` | the coordination board |
 | `claim <resource>... [--purpose P] [--ttl 30] [--as NAME]` | claim resources by hand |
@@ -693,8 +752,10 @@ name on the command line holds a quotation mark (a quoted folder that ends with 
 14. `tasks install`, unless `-NoTasks` is set or this is a trial run.
 15. Unless `-NoStart` is set: `ops\stop-hub.ps1` stops this data folder's hub if it runs. Then
     the hub and the Remote Control servers are started through the scheduled tasks this run
-    registered, or hidden with `ops\start-hub.ps1` and `ops\start-rc.ps1` when there are none,
-    and setup waits up to 90 seconds for `GET /api/health`.
+    registered, or hidden with `ops\start-hub.ps1` and `ops\start-rc.ps1` when there are none.
+    A task that does not run within 15 seconds (it runs only in a signed-in desktop session, so
+    not over a remote shell) counts as none: setup says so and starts the script itself. Then
+    setup waits up to 90 seconds for `GET /api/health`.
 16. `next-steps`. After `-HomeDir` or `-DataDir` it adds the line that makes the printed
     commands mean those folders.
 
@@ -797,7 +858,7 @@ Changes are added as new migrations in `hub\db.py`; applied ones are never edite
 | `hub\config.py`, `db.py` | configuration, the database and its schema |
 | `hub\ingest.py`, `search.py`, `roster.py` | transcripts, search, running sessions and their state |
 | `hub\alerts.py`, `state_words.py` | hook events, alerts, the digest, the shared state words |
-| `hub\messaging.py`, `dispatch.py`, `jobs.py` | messaging, starting sessions, the job queue |
+| `hub\messaging.py`, `stamp.py`, `dispatch.py`, `jobs.py`, `closing.py` | messaging and its sender stamp, starting sessions, the job queue, closing sessions |
 | `hub\board.py`, `capacity.py` | coordination board, memory recommendation |
 | `hub\drive_reports.py` | the report files |
 | `hub\server.py`, `cli.py`, `mcp_server.py`, `static\` | HTTP server, command line, MCP server, web app |

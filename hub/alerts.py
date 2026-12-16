@@ -338,7 +338,11 @@ def digest(conn, since: str = "1h", profiles=None) -> str:
     for key, row in states.items():
         if state_words.state_of(row) == "needs_you":
             st = stats[key]
-            if not st["needs"]:
+            if row.get("ask"):          # the job card says what it needs: not "waiting for your input"
+                st["needs"] = [x for x in st["needs"] if x[1] != NEEDS_YOU["idle_prompt"]]
+                st["needs"].append((row.get("last_event_at") or row.get("last_activity"),
+                                    state_words.state_text(row).replace("needs you", "Needs you", 1), row["ask"]))
+            elif not st["needs"]:
                 st["needs"].append((row.get("last_event_at") or row.get("last_activity"),
                                     state_words.state_text(row).replace("needs you", "Needs you", 1),
                                     row.get("attention_detail")))
@@ -400,7 +404,8 @@ def digest(conn, since: str = "1h", profiles=None) -> str:
             waiting = _waiting(k)
             for ts, t, d in st["needs"]:
                 if waiting:
-                    out.append("    NEEDS YOU %s: %s%s" % (_hm(ts), t, (" - " + _line(d, 140))
+                    n = 600 if row and d and d == row.get("ask") else 140
+                    out.append("    NEEDS YOU %s: %s%s" % (_hm(ts), t, (" - " + _line(d, n))
                                                         if d else ""))
                 else:
                     out.append("    earlier prompt %s (not waiting now, the session is %s): %s"

@@ -27,6 +27,9 @@ Logs are in `%USERPROFILE%\.claude-hub\logs`:
 The command line says "hub not running"; the tools say "Claude Hub is not running".
 
 - Start it: `Start-ScheduledTask ClaudeHub` (or the name in `task_name`, if you chose another).
+  The task runs only while you are signed in to Windows at the PC (or over Remote Desktop); from
+  a remote shell it does nothing. There, start the hub with
+  `powershell -ExecutionPolicy Bypass -File ops\start-hub.ps1`.
 - If it stops again right away, read the end of `supervisor.log` and `hub.log`.
 - "cannot open the DB: it is locked by another process" means a second hub was started while one
   is running. Stop everything with `ops\stop-hub.ps1`, then start the task again.

@@ -10,7 +10,14 @@ it before you choose the `full` preset or publish anything to the internet.
   your prompts, the replies and the tool output. Transcripts contain whatever your sessions saw,
   which can include code, file contents and sometimes secrets that a command printed.
 - **Act.** It can start a Claude Code session in any folder, under any of your accounts, with any
-  prompt. It can send a message to a running session and bring an ended one back.
+  prompt. It can send a message to a running session and bring an ended one back. It can close
+  a session: end its process (the conversation is kept). It asks for a confirmation first when
+  the session is working, waits for an answer or holds something, and it refuses sessions whose
+  process another program owns.
+- **Say who sent a message.** Claude Code shows every message the hub delivers as coming from
+  another session. The hub's own first line says whether you typed it in the web app, another
+  session sent it, or the job queue did; a sender cannot write or imitate that line. A session
+  should give a message from another session only the authority of what you told that session.
 
 A Claude Code session can run commands as you. So the plain statement is:
 

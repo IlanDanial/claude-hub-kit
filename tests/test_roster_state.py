@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 import conftest
-from hub import alerts, config, roster, server
+from hub import alerts, config, roster, server, state_words
 from test_data_support import open_db
 
 A = "a1a1a1a1-0000-4000-8000-000000000001"       # literal session ids; the job id is the first 8
@@ -118,7 +118,7 @@ def test_merge_parked_workers_carry_their_card_time(tmp_path, alive):
         assert r["status_at"] == at                                   # no process: the card's own time
     w = rows[C]
     assert (w["live"], w["kind"], w["status"], w["state"]) == (True, "background", "busy", "working")
-    assert roster.read_job_card(_profile(tmp_path), B[:8]).keys() == {"sessionId", "state", "tempo", "updatedAt"}
+    assert roster.read_job_card(_profile(tmp_path), B[:8]).keys() == {"sessionId", "state", "tempo", "updatedAt", "needs"}
 
 
 def test_merge_marks_a_dead_interactive_session_ended(tmp_path, alive):
@@ -287,6 +287,205 @@ def test_server_ui_state_passes_the_canonical_value_through():
     assert server.ui_state({"ui_state": "ended", "needs_attention": True}) == "ended"
     assert server.ui_state({"live": True, "status": "busy"}) == "working"         # legacy fallback
 
+
+# ---------------------------------------------------------------------------------------
+# a parked job whose conversation was moved to another account
+# ---------------------------------------------------------------------------------------
+def _parked_on_team(tmp_path, monkeypatch, card_at, transcript=None, last_ts=None):
+    """One background job of the team account, retired with a blocked card at `card_at`; no
+    process. `transcript`: [(type, time)] lines of its transcript file; `last_ts`: the time of the
+    transcript's last line as the hub ingested it."""
+    prof = _profile(tmp_path, cards={A[:8]: {"sessionId": A, "state": "working", "tempo": "blocked",
+                                              "updatedAt": _iso(card_at)}})
+    if transcript is not None:
+        folder = Path(prof.config_dir) / "projects" / "C--x"
+        folder.mkdir(parents=True, exist_ok=True)
+        lines = [{"type": kind, "timestamp": _iso(at), "sessionId": A,
+                  "message": {"role": "user", "content": "run the nightly checks"} if kind == "user" else None}
+                 for kind, at in transcript]
+        (folder / (A + ".jsonl")).write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    agents = [{"id": A[:8], "kind": "background", "sessionId": A, "state": "blocked", "cwd": "C:\\x", "name": "job"}]
+    monkeypatch.setattr(roster, "run_agents", lambda p, timeout=None: (agents, None))
+    monkeypatch.setattr(roster, "read_session_files", lambda p: [])
+    monkeypatch.setattr(roster, "pid_alive", lambda pid, proc_start=None: False)
+    monkeypatch.setattr(roster, "_utcnow", lambda: T0)
+    conn = open_db(tmp_path)
+    roster.refresh(conn, [prof])
+    if last_ts is not None:
+        conn.execute("INSERT INTO sessions(profile, session_id, last_ts, last_text, last_role, n_prompts) "
+                     "VALUES ('team', ?, ?, 'Which of the two do you want?', 'assistant', 1)", [A, last_ts])
+    return conn
+
+
+def _hook(conn, at, prof, event, ntype=None):
+    conn.execute("INSERT INTO hook_events(ts, profile, session_id, event, notification_type) VALUES (?, ?, ?, ?, ?)",
+                 [at, prof, A, event, ntype])
+
+
+def test_a_parked_job_moved_to_another_account_is_ended(tmp_path, monkeypatch):
+    """The conversation was copied to the client account (same session id) and opened there after
+    the card: the team account's old card no longer waits on the user."""
+    card_at = T0 - timedelta(hours=6)
+    conn = _parked_on_team(tmp_path, monkeypatch, card_at)
+    _hook(conn, card_at + timedelta(seconds=1), "team", "StopFailure")      # its own failure, with the card
+    r = roster.get_session(conn, "team", A)
+    assert (r["live"], r["ui_state"], r["ui_reason"], r["parked"]) == (False, "needs_you", "blocked", True)
+    _hook(conn, card_at + timedelta(hours=5), "client", "SessionStart")
+    for r in (roster.get_session(conn, "team", A),
+              {x["session_id"]: x for x in roster.list_sessions(conn, profile="team")}[A]):
+        assert (r["live"], r["ui_state"], r["ui_reason"], r["parked"]) == (False, "ended", None, False)
+        assert r["state"] is None and r["job_state"] == "blocked"        # the raw card stays visible
+        assert not r["needs_attention"] and r["attention_detail"] is None
+
+
+def test_closing_an_older_copy_on_the_other_account_does_not_hide_a_parked_job(tmp_path, monkeypatch):
+    """The session ran on the client account first and was parked on team later. That old copy
+    ending afterwards says nothing about the card; a start or a turn there after the card does."""
+    card_at = T0 - timedelta(hours=6)
+    conn = _parked_on_team(tmp_path, monkeypatch, card_at)
+    _hook(conn, card_at - timedelta(hours=10), "client", "SessionStart")
+    _hook(conn, card_at - timedelta(hours=9), "client", "Stop")
+    _hook(conn, card_at + timedelta(hours=1), "client", "Notification", "idle_prompt")
+    _hook(conn, card_at + timedelta(hours=1, minutes=1), "client", "SessionEnd")
+    r = roster.get_session(conn, "team", A)
+    assert (r["ui_state"], r["ui_reason"], r["parked"]) == ("needs_you", "blocked", True)
+    _hook(conn, card_at + timedelta(hours=2), "client", "SessionStart")
+    assert roster.get_session(conn, "team", A)["ui_state"] == "ended"
+
+
+def test_synthetic_parked_card_and_another_account():
+    card = T0
+    base = dict(live=False, kind="background", status=None, state="blocked", status_at=card)
+    assert _st(**base, elsewhere_at=card - timedelta(hours=3))["parked"]            # there before the card
+    assert _st(**base, elsewhere_at=card + timedelta(seconds=30))["parked"]         # within the slack
+    assert _st(**base, elsewhere_at=card + timedelta(hours=5))["ui_state"] == "ended"
+    # never for a live worker: its own card is its state
+    live = _st(kind="background", status="idle", state="blocked", elsewhere_at=T0 + timedelta(hours=5))
+    assert (live["ui_state"], live["ui_reason"]) == ("needs_you", "blocked")
+    # nor for a prompt on screen
+    ev = ("Notification", "permission_prompt", T0, ASK)
+    assert _st(status="busy", ev=ev, elsewhere_at=T0 + timedelta(hours=5))["ui_reason"] == "permission_prompt"
+
+
+# ---------------------------------------------------------------------------------------
+# a permission prompt is named as one
+# ---------------------------------------------------------------------------------------
+def _live_worker(tmp_path, monkeypatch, alive, *, waiting_for=True):
+    """A live background worker whose card is blocked on a tool approval."""
+    alive.add(4501)
+    card = {"sessionId": A, "state": "working", "tempo": "blocked", "updatedAt": _iso(T0 - timedelta(minutes=2)),
+            "needs": "approve Bash: npm test"}
+    prof = _profile(tmp_path, cards={A[:8]: card})
+    f = {"pid": 4501, "sessionId": A, "cwd": "C:\\x", "kind": "bg", "jobId": A[:8], "status": "waiting",
+         "statusUpdatedAt": _ms(T0 - timedelta(minutes=2))}
+    a = {"id": A[:8], "pid": 4501, "kind": "background", "sessionId": A, "state": "blocked", "status": "waiting",
+         "cwd": "C:\\x"}
+    if waiting_for:
+        f["waitingFor"] = a["waitingFor"] = "permission prompt"
+    monkeypatch.setattr(roster, "run_agents", lambda p, timeout=None: ([a], None))
+    monkeypatch.setattr(roster, "read_session_files", lambda p: [f])
+    monkeypatch.setattr(roster, "_utcnow", lambda: T0)
+    conn = open_db(tmp_path)
+    roster.refresh(conn, [prof])
+    return roster.get_session(conn, "team", A)
+
+
+@pytest.mark.parametrize("waiting_for", [True, False], ids=["waitingFor", "card-only"])
+def test_waiting_on_a_permission_prompt_says_so(tmp_path, monkeypatch, alive, waiting_for):
+    r = _live_worker(tmp_path, monkeypatch, alive, waiting_for=waiting_for)
+    assert (r["live"], r["ui_state"], r["ui_reason"], r["parked"]) == (True, "needs_you", "permission_prompt", False)
+    assert state_words.state_text(r) == "needs you (permission prompt)"
+    assert r["attention_reason"] == "permission_prompt" and r["state"] == "blocked"      # the raw card is kept
+    assert r["ask"] == "approve Bash: npm test" == r["attention_detail"]                  # what the card asks
+
+
+def test_synthetic_waiting_for_only_names_the_reason():
+    assert _st(status="waiting", waiting_for="permission prompt")["ui_reason"] == "permission_prompt"
+    assert _st(status="waiting")["ui_reason"] == "waiting"
+    assert _st(status="waiting", waiting_for="user input")["ui_reason"] == "waiting"
+    bg = dict(kind="background", status="waiting", state="blocked")
+    assert _st(**bg, waiting_for="permission prompt")["ui_reason"] == "permission_prompt"
+    assert _st(**bg)["ui_reason"] == "blocked"                               # a question on the card
+    # never creates a needs_you by itself, and a parked job has no prompt on screen
+    assert _st(status="idle", waiting_for="permission prompt")["ui_state"] == "idle"
+    assert _st(status="busy", waiting_for="permission prompt")["ui_state"] == "working"
+    assert _st(live=False, kind="background", status=None, state="blocked", status_at=T0,
+               waiting_for="permission prompt")["ui_reason"] == "blocked"
+
+
+# ---------------------------------------------------------------------------------------
+# a line written when the worker is retired is not a turn
+# ---------------------------------------------------------------------------------------
+def test_a_line_written_when_the_worker_retires_does_not_end_its_card(tmp_path, monkeypatch):
+    """The job asks the user to pick one of two options; a housekeeping line lands 40 minutes
+    after the card when its worker is retired. Its last real prompt is older than the card, so
+    it still waits on the user."""
+    card_at = T0 - timedelta(hours=2)
+    late = card_at + timedelta(minutes=40)
+    conn = _parked_on_team(tmp_path, monkeypatch, card_at, last_ts=late,
+                           transcript=[("user", card_at - timedelta(hours=1)), ("system", late)])
+    r = roster.get_session(conn, "team", A)
+    assert (r["live"], r["ui_state"], r["ui_reason"], r["parked"]) == (False, "needs_you", "blocked", True)
+
+
+def test_a_prompt_after_the_card_ends_it_without_any_hook(tmp_path, monkeypatch):
+    card_at = T0 - timedelta(hours=2)
+    conn = _parked_on_team(tmp_path, monkeypatch, card_at, last_ts=card_at + timedelta(hours=1),
+                           transcript=[("user", card_at - timedelta(hours=1)), ("user", card_at + timedelta(hours=1))])
+    r = roster.get_session(conn, "team", A)
+    assert (r["ui_state"], r["parked"], r["state"]) == ("ended", False, None)
+
+
+def test_without_a_transcript_file_the_old_margin_applies(tmp_path, monkeypatch):
+    card_at = T0 - timedelta(hours=2)
+    conn = _parked_on_team(tmp_path, monkeypatch, card_at, last_ts=card_at + timedelta(minutes=40))
+    assert roster.get_session(conn, "team", A)["ui_state"] == "ended"
+
+
+# ---------------------------------------------------------------------------------------
+# an idle row says what it still holds on the board
+# ---------------------------------------------------------------------------------------
+def _board_db(tmp_path, monkeypatch, status="idle"):
+    """Three live sessions: A holds active task #1 (no lease), B holds tasks #2 and #3 and two
+    leases of #2 (a blocked task #4 does not count), C holds a lease without a task."""
+    conn = open_db(tmp_path)
+    agents = [{"sessionId": s, "pid": i, "kind": "interactive", "status": status, "startedAt": _ms(T0 - timedelta(hours=3))}
+              for i, s in enumerate((A, B, C), 1)]
+    monkeypatch.setattr(roster, "run_agents", lambda p, timeout=None: (agents, None))
+    monkeypatch.setattr(roster, "read_session_files", lambda p: [])
+    monkeypatch.setattr(roster, "pid_alive", lambda pid, proc_start=None: True)
+    monkeypatch.setattr(roster, "_utcnow", lambda: T0)
+    roster.refresh(conn, [_profile(tmp_path)])
+    for tid, sid, st in ((1, A, "active"), (2, B, "active"), (3, B, "active"), (4, B, "blocked")):
+        conn.execute("INSERT INTO tasks(id, created_at, updated_at, profile, session_id, title, status) "
+                     "VALUES (?, ?, ?, 'team', ?, 't', ?)", [tid, T0, T0, sid, st])
+    for cid, sid, tid, exp in ((10, B, 2, T0 + timedelta(hours=2)), (11, B, 2, T0 + timedelta(hours=2)),
+                               (12, C, None, T0 + timedelta(minutes=30))):
+        conn.execute("INSERT INTO claims(id, resource, kind, holder_profile, holder_session, task_id, acquired_at, "
+                     "expires_at) VALUES (?, ?, 'path', 'team', ?, ?, ?, ?)", [cid, "path:x%d" % cid, sid, tid, T0, exp])
+    return conn
+
+
+def test_idle_rows_say_what_they_hold_on_the_board(tmp_path, monkeypatch):
+    conn = _board_db(tmp_path, monkeypatch)
+    rows = {r["session_id"]: r for r in roster.list_sessions(conn)}
+    assert {r["ui_state"] for r in rows.values()} == {"idle"}                   # the state itself never changes
+    assert rows[A]["ui_note"] == "holds task #1"
+    assert rows[B]["ui_note"] == "holds tasks #2, #3"
+    assert rows[C]["ui_note"] == "holds a board lease"
+    assert state_words.state_text(rows[A]) == "idle (holds task #1)"
+    assert "idle (holds task #1)" in state_words.session_line(rows[A])[0]
+    # the lease expired, the tasks finished: nothing left to say
+    conn.execute("UPDATE claims SET expires_at = ?", [T0 - timedelta(minutes=1)])
+    conn.execute("UPDATE tasks SET status = 'done' WHERE status = 'active'")
+    assert {r["ui_note"] for r in roster.list_sessions(conn)} == {None}
+
+
+def test_only_idle_rows_get_the_note(tmp_path, monkeypatch):
+    conn = _board_db(tmp_path, monkeypatch, status="busy")
+    rows = roster.list_sessions(conn)
+    assert {(r["ui_state"], r["ui_note"]) for r in rows} == {("working", None)}
+    assert state_words.state_text({"ui_state": "working", "ui_note": "holds task #1"}) == "working"
 
 # ---------------------------------------------------------------------------------------
 # ops/roster-check.py: ground truth vs the roster

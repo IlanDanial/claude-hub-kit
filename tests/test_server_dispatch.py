@@ -19,6 +19,7 @@ from test_server_fakes import (API_TOKEN, HOOK_SECRET, LEAKY_TOKEN, PASSCODE, be
                                make_cfg)
 
 from hub import server
+from hub.stamp import UNKNOWN_LINE
 
 TEAM_ALIAS = getattr(make_cfg().profile("team"), "alias", None)   # the example alias of the "team" profile
 
@@ -395,7 +396,7 @@ def test_resume(tmp_path):
     assert r.json()["attach"]["alias_command"] == f"{TEAM_ALIAS} attach {STUB_BG}"
     assert r.json()["permission_mode"] == "auto"
     call = hub.lib.dispatch.calls[-1]
-    assert call[:4] == ("resume", "team", LIVE_SID, "carry on") and isinstance(call[4], server.LiveConfig)
+    assert call[:4] == ("resume", "team", LIVE_SID, UNKNOWN_LINE + "\ncarry on") and isinstance(call[4], server.LiveConfig)
     c.post(f"/api/sessions/team/{LIVE_SID}/resume", json={}, headers=bearer())
     assert hub.lib.dispatch.calls[-1][3] is None
     r = c.post(f"/api/sessions/team/{BUSY_SID}/resume", json={}, headers=bearer())
@@ -559,7 +560,7 @@ def test_cli_dispatch_commands(dispatch_server, tmp_path, monkeypatch, capsys):
     assert cli.main(["cancel", "#2"]) == 0 and "job #2 cancelled" in capsys.readouterr().out
     assert cli.main(["cancel", "2"]) == 1 and "already cancelled" in capsys.readouterr().err
     assert cli.main(["resume", "team", LIVE_SID, "keep", "going"]) == 0
-    assert dispatch_server.dispatch.calls[-1][:4] == ("resume", "team", LIVE_SID, "keep going")
+    assert dispatch_server.dispatch.calls[-1][:4] == ("resume", "team", LIVE_SID, UNKNOWN_LINE + "\nkeep going")
     assert f"attach: {TEAM_ALIAS} attach" in capsys.readouterr().out
     assert cli.main(["restart", "team", LIVE_SID]) == 0 and "restarted team" in capsys.readouterr().out
     assert cli.main(["restart", "team", BUSY_SID]) == 1 and "idle" in capsys.readouterr().err

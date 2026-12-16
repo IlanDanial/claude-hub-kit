@@ -73,6 +73,7 @@ from . import capacity
 from . import config as hubconfig
 from . import db as hubdb
 from . import dispatch
+from . import stamp
 
 log = logging.getLogger("hub.jobs")
 
@@ -98,8 +99,8 @@ SINCE_SLACK = timedelta(seconds=5)          # signals this close before started_
 TAIL_BYTES = 1024 * 1024
 RESULT_MAX = 4000
 NEEDS_YOU_WINDOW = timedelta(hours=24)
-CONTINUE_TEXT = ("The usage limit has reset. Continue the task you were working on when the limit "
-                 "was reached; do not repeat work that is already complete.")
+CONTINUE_TEXT = stamp.QUEUE_LINE + ("\nThe usage limit has reset. Continue the task you were working on when "
+                                    "the limit was reached; do not repeat work that is already complete.")
 LOCAL_TZ = None                             # a tzinfo to override the PC's zone (tests)
 
 _LOCK = threading.RLock()                   # job state transitions (runner, hooks, API threads)

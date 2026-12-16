@@ -10,6 +10,7 @@ import pytest
 from test_server_fakes import API_TOKEN, HOOK_SECRET, LEAKY_TOKEN, bearer, client, make_hub
 
 from hub import server
+from hub.stamp import UNKNOWN_LINE
 
 
 def test_sessions_never_leak_tokens_or_sockets():
@@ -119,7 +120,7 @@ def test_send_validates_and_redacts_result():
     r = c.post(f"/api/sessions/team/{sid}/send", json={"text": "hello there"}, headers=bearer())
     assert r.status_code == 200 and r.json()["ok"] is True and r.json()["via"] == "pipe"
     assert LEAKY_TOKEN not in r.text
-    assert hub.lib.messaging.sent == [("team", sid, "hello there")]
+    assert hub.lib.messaging.sent == [("team", sid, UNKNOWN_LINE + "\nhello there")]
 
 
 def test_send_failure_has_error_message():

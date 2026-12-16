@@ -18,7 +18,7 @@
     authed: false, profiles: [], sessions: null, sessionsErr: null, filter: 'active', openEnded: new Set(),
     unread: 0, es: null, route: null, nav: 0, detail: null, alerts: null, alertsMode: 'unread',
     stats: null, charts: [], seq: 0, searchSeq: 0, timers: {}, pending: new Map(), capacity: null,
-    dinfo: null, dinfoErr: null, dform: null, jobs: null, jobsErr: null, jobsFilter: 'active', activeJobs: 0,
+    sel: null, dinfo: null, dinfoErr: null, dform: null, jobs: null, jobsErr: null, jobsFilter: 'active', activeJobs: 0,
   };
 
   const svg = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
@@ -31,6 +31,7 @@
     search: svg('<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/>'),
     logout: svg('<path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M9 8l-4 4 4 4M5 12h10"/>'),
     play: svg('<path d="M8 5.5v13l10.5-6.5z"/>'),
+    x: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
     copy: svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/>'),
   };
 
@@ -175,6 +176,7 @@
     const prev = S.route;
     S.route = r;
     S.seq++;
+    if (r.view !== 'sessions') S.sel = null;
     if (r.view !== 'detail') S.detail = null;
     const tab = r.view === 'detail' ? 'sessions' : r.view === 'jobs' ? 'dispatch' : r.view;
     $$('#tabs a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
@@ -217,7 +219,8 @@
   function viewSessions() {
     setTop({
       title: 'Sessions',
-      actions: `<button type="button" class="icon-btn" data-act="reload" aria-label="Refresh">${IC.refresh}</button>
+      actions: `<button type="button" class="btn small" data-act="select" aria-pressed="${!!S.sel}">${S.sel ? 'Done' : 'Select'}</button>
+                <button type="button" class="icon-btn" data-act="reload" aria-label="Refresh">${IC.refresh}</button>
                 <button type="button" class="icon-btn accent" data-act="new" aria-label="New session (Dispatch)">${IC.plus}</button>`,
     });
     renderSessions();
@@ -254,13 +257,19 @@
     if (!r.can_send) tags.push('<span class="tag">View-only</span>');
     if (r.kind && r.kind !== 'interactive') tags.push(`<span class="tag">${esc(r.kind)}</span>`);
     if (st !== 'ended' && !r.live) tags.push(`<span class="tag">${r.parked ? 'parked, no process' : 'no process'}</span>`);
+    if (st === 'idle' && r.ui_note) tags.push(`<span class="tag">${esc(r.ui_note)}</span>`);
     if (r.git_branch && r.git_branch !== 'HEAD') tags.push(`<span class="tag">${esc(r.git_branch)}</span>`);
     const why = reasonOf(r);
     const attn = [why, r.attention_detail].filter(Boolean).join(': ');
-    return `<a class="card s-card st-${esc(st)}" href="#/s/${enc(r.profile)}/${enc(r.session_id)}">
-      <div class="r1">${badge(st)}<span class="t">${esc(titleOf(r))}</span><span class="time">${esc(ago(r.last_activity || r.started_at))}</span></div>
+    const key = keyOf(r);
+    const open = st !== 'ended';
+    const on = !!(S.sel && S.sel.has(key));
+    if (r.closed_at) tags.push('<span class="tag">closed</span>');
+    if (open && !S.sel) tags.push(`<button type="button" class="close-btn" data-act="close-one" data-key="${esc(key)}" aria-label="Close ${esc(titleOf(r))}">${IC.x}Close</button>`);
+    return `<a class="card s-card st-${esc(st)}${on ? ' sel' : ''}" href="#/s/${enc(r.profile)}/${enc(r.session_id)}"${S.sel && open ? ` data-act="pick" data-key="${esc(key)}" role="checkbox" aria-checked="${on}"` : ''}>
+      <div class="r1">${S.sel && open ? `<span class="box" aria-hidden="true">${on ? IC.check : ''}</span>` : ''}${badge(st)}<span class="t">${esc(titleOf(r))}</span><span class="time">${esc(ago(r.last_activity || r.started_at))}</span></div>
       ${r.cwd ? `<div class="cwd mono">${esc(home(r.cwd))}</div>` : ''}
-      ${st === 'needs_you' && attn ? `<div class="last attn">${esc(oneLine(attn, 320))}</div>`
+      ${st === 'needs_you' && attn ? `<div class="last attn${r.ask ? ' ask' : ''}">${esc(oneLine(attn, r.ask ? 640 : 320))}</div>`
         : r.last_text ? `<div class="last">${esc(oneLine(r.last_text, 320))}</div>` : ''}
       <div class="tags">${tags.join('')}</div></a>`;
   }
@@ -300,7 +309,90 @@
     }
     if (!all.length) html += '<div class="empty"><b>No sessions yet</b>They appear as the hub ingests transcripts and hooks fire.</div>';
     else if (!shown && f !== 'active') html += `<div class="empty"><b>Nothing here</b>No sessions are ${esc((STATE[f] || '').toLowerCase())} right now.</div>`;
+    if (S.sel) {
+      const open = new Set(all.filter((r) => stateOf(r) !== 'ended').map(keyOf));
+      for (const k of S.sel) if (!open.has(k)) S.sel.delete(k);     // ended meanwhile
+      const n = S.sel.size;
+      html += `<div class="selbar"><span class="n">${n} selected</span>
+        <button type="button" class="btn small" data-act="pick-all">All shown</button>
+        <button type="button" class="btn small primary" data-act="close-sel"${n ? '' : ' disabled'}>Close selected</button></div>`;
+    }
     v.innerHTML = html;
+  }
+
+  // ------------------------------------------------------------------ close
+  // Closing ends a session's process if it has one and shows it as ended; the conversation stays and
+  // can be resumed. The sheet first asks the hub what closing would do (`check`) and lists every
+  // warning and ask; the confirmation then covers exactly what was shown (`seen`).
+  const keyOf = (r) => r.profile + '/' + r.session_id;
+  const NOT_CLOSED = { refused: "Can't be closed from here", failed: 'Not closed', unknown: 'Not found', already_ended: 'Already ended' };
+  function sheet() {
+    let el = $('#sheet');
+    if (!el) {
+      el = document.createElement('dialog');
+      el.id = 'sheet';
+      el.className = 'sheet';
+      el.setAttribute('aria-labelledby', 'sheet-t');
+      el.addEventListener('click', (e) => { if (e.target === el && !S.closing) el.close(); });
+      el.addEventListener('cancel', (e) => { if (S.closing) e.preventDefault(); });
+      document.body.appendChild(el);
+    }
+    if (!el.open) el.showModal();
+    return el;
+  }
+  function closeItem(r) {
+    const can = r.result === 'can_close' || r.result === 'needs_confirm';
+    return `<div class="sh-item${can ? '' : ' off'}"><div class="sh-t"><b>${esc(r.title || String(r.session_id || '').slice(0, 8))}</b><span class="tag">${esc(r.profile)}</span></div>
+      ${r.ask ? `<div class="sh-ask"><span class="lbl">Still asking</span>${esc(r.ask)}</div>` : ''}
+      ${(r.warnings || []).filter((w) => w.code !== 'ask' || !r.ask).map((w) => `<div class="sh-w">${esc(w.text)}</div>`).join('')}
+      ${can && r.note ? `<div class="sh-w">${esc(r.note)}</div>` : ''}
+      ${can ? '' : `<div class="sh-w">${esc(NOT_CLOSED[r.result] || r.result)}: ${esc(r.detail || '')}.</div>`}</div>`;
+  }
+  function closeSheet(rows, note = '') {
+    const can = rows.filter((r) => r.result === 'can_close' || r.result === 'needs_confirm');
+    S.closeRows = can;
+    const n = can.length;
+    sheet().innerHTML = `<h2 id="sheet-t">${n ? `Close ${n === 1 ? 'this session' : n + ' sessions'}?` : 'Not closed'}</h2>
+      <p class="sh-n">${esc(note || (n ? 'The conversation is kept, and Resume brings it back.' : ''))}</p>
+      <div class="sh-list">${rows.map(closeItem).join('')}</div>
+      <div class="sh-act"><button type="button" class="btn" data-act="sheet-x">${n ? 'Cancel' : 'OK'}</button>
+      ${n ? `<button type="button" class="btn primary" data-act="close-go">${can.some((r) => r.warnings && r.warnings.length) ? 'Close anyway' : 'Close'}</button>` : ''}</div>`;
+  }
+  async function askClose(keys) {
+    if (!keys.length) return;
+    sheet().innerHTML = '<h2 id="sheet-t">Checking\u2026</h2><div class="skeleton"></div><div class="sh-act"><button type="button" class="btn" data-act="sheet-x">Cancel</button></div>';
+    try {
+      const res = await api('/api/sessions/close', { json: { check: true, sessions: keys.map((k) => { const i = k.indexOf('/'); return { profile: k.slice(0, i), session_id: k.slice(i + 1) }; }) } });
+      if ($('#sheet').open) closeSheet(res.results);
+    } catch (e) {
+      $('#sheet').close();
+      if (e.status !== 401) toast(e.message, 'error');
+    }
+  }
+  async function doClose(btn) {
+    const rows = S.closeRows || [];
+    if (!rows.length || S.closing) return;
+    S.closing = true;
+    $$('#sheet .btn').forEach((b) => { b.disabled = true; });
+    btn.textContent = 'Closing\u2026';
+    try {
+      const res = await api('/api/sessions/close', { json: { confirm: true, sessions: rows.map((r) => ({ profile: r.profile, session_id: r.session_id, seen: r.seen })) } });
+      const left = res.results.filter((r) => !r.ok);
+      const done = res.results.length - left.length;
+      const windows = res.results.filter((r) => r.ok && r.note).length;
+      const one = done === 1 ? res.results.find((r) => r.ok) : null;
+      if (done) toast(one ? String(one.detail || 'Closed').replace(/^./, (c) => c.toUpperCase()) : `${done} sessions closed` + (windows ? `; ${windows} terminal window${windows === 1 ? ' stays' : 's stay'} open on the PC` : ''));
+      S.sel = null;
+      if (left.length) closeSheet(left, 'Something changed or went wrong with ' + (left.length === 1 ? 'this one' : 'these') + (done ? `; ${done} closed.` : '.'));
+      else $('#sheet').close();
+    } catch (e) {
+      $('#sheet').close();
+      if (e.status !== 401) toast(e.message, 'error');
+    }
+    S.closing = false;
+    if (!S.authed || !S.route) return;
+    if (S.route.view === 'sessions') viewSessions();
+    else if (S.route.view === 'detail') { S.sessions = null; loadTranscript(); loadControl(); }
   }
 
   // ------------------------------------------------------------------ session detail
@@ -430,7 +522,7 @@
       d.msgs = [...map.values()].sort(cmpMsg);
       if (older || initial) d.hasMore = !!data.has_more;
       // a pending (just sent) message disappears once the transcript shows it
-      const shown = d.pending.filter((p) => !p.failed && d.msgs.some((m) => m.role === 'user' && String(m.text || '').trim() === p.text));
+      const shown = d.pending.filter((p) => !p.failed && d.msgs.some((m) => m.role === 'user' && [p.text, p.sent].includes(String(m.text || '').trim())));
       for (const p of shown) d.pending.splice(d.pending.indexOf(p), 1);
       d.loaded = true;
     } catch (e) {
@@ -451,12 +543,15 @@
     const s = d.session;
     setTop({
       title: s ? titleOf(s) : 'Session', sub: s ? `${s.profile} \u00b7 ${home(s.cwd)}` : d.profile, back: true,
-      actions: `<button type="button" class="icon-btn" data-act="reload" aria-label="Refresh">${IC.refresh}</button>`,
+      actions: `${s && stateOf(s) !== 'ended' ? `<button type="button" class="btn small" data-act="close-one" data-key="${esc(d.profile + '/' + d.sid)}">${IC.x}Close</button>` : ''}
+        <button type="button" class="icon-btn" data-act="reload" aria-label="Refresh">${IC.refresh}</button>`,
     });
     if (!s) { el.innerHTML = `<span class="tag">${esc(d.profile)}</span><span class="mono">${esc(d.sid)}</span>`; return; }
     const st = stateOf(s);
     const when = s.live ? (s.started_at ? 'started ' + ago(s.started_at) : '') : (s.last_activity ? 'last active ' + ago(s.last_activity) : '');
     el.innerHTML = `${badge(st)}${s.can_send ? '' : '<span class="tag">View-only</span>'}`
+      + (s.closed_at ? '<span class="tag">closed</span>' : '')
+      + (st === 'idle' && s.ui_note ? `<span class="tag">${esc(s.ui_note)}</span>` : '')
       + (s.kind && s.kind !== 'interactive' ? `<span class="tag">${esc(s.kind)}</span>` : '')
       + (s.git_branch && s.git_branch !== 'HEAD' ? `<span class="tag">${esc(s.git_branch)}</span>` : '')
       + (s.model ? `<span class="tag">${esc(String(s.model).replace(/^claude-/, ''))}</span>` : '')
@@ -582,8 +677,8 @@
     const hint = s.send_via === 'pipe' || s.live
       ? 'Goes straight into the live session.'
       : prof.logged_in === false
-        ? `Not running, and the ${s.profile} account's Claude CLI is not signed in on the PC: a headless resume will likely fail.`
-        : 'Not running: sending resumes it headless (claude -p). Resume live (above) brings it back as a live session instead.';
+        ? `Not running, and the ${s.profile} account's Claude CLI is not signed in on the PC: resuming it will likely fail.`
+        : 'Not running: sending brings it back with your message as a live background session, in the mode the hub starts sessions in.';
     if (el.dataset.ready === '1') { $('#d-hint').textContent = hint; return; }
     el.className = 'composer';
     el.dataset.ready = '1';
@@ -610,7 +705,15 @@
     scrollBottom();
     try {
       const res = await api(`/api/sessions/${enc(d.profile)}/${enc(d.sid)}/send`, { json: { text } });
-      p.status = res.via === 'pipe' ? 'Delivered' : res.via === 'resume' ? 'Resuming headless\u2026' : 'Sent';
+      p.sent = String(res.text || text).trim();   // with the hub's first line, as the transcript will show it
+      p.status = res.via === 'pipe' ? 'Delivered' : res.via === 'resume' ? 'Resumed with it' : 'Sent';
+      if (res.via === 'resume' && res.session_id && res.session_id !== d.sid && S.detail === d) {
+        d.pending.splice(d.pending.indexOf(p), 1);   // it continues as a copy under a new id
+        toast(res.detail || 'Resumed');
+        S.sessions = null;
+        location.hash = `#/s/${enc(d.profile)}/${enc(res.session_id)}`;
+        return;
+      }
     } catch (e) {
       if (e.status === 401) return;
       p.status = 'Not sent: ' + e.message;
@@ -1407,6 +1510,13 @@
     new: () => { location.hash = '#/dispatch'; },
     resume: (el) => sessionAction('resume', el),
     restart: (el) => sessionAction('restart', el),
+    select: () => { S.sel = S.sel ? null : new Set(); viewSessions(); },
+    pick: (el) => { const k = el.dataset.key; if (S.sel.has(k)) S.sel.delete(k); else S.sel.add(k); renderSessions(); },
+    'pick-all': () => { $$('.s-card[data-act="pick"]').forEach((c) => S.sel.add(c.dataset.key)); renderSessions(); },
+    'close-one': (el) => askClose([el.dataset.key]),
+    'close-sel': () => askClose([...S.sel]),
+    'close-go': (el) => doClose(el),
+    'sheet-x': () => $('#sheet').close(),
     copy: (el) => {
       const text = el.dataset.text || '';
       const done = () => toast('Copied: ' + text);
