@@ -25,8 +25,10 @@ to, their aliases and the permission mode of dispatched sessions all come from c
 ``Config.permission_mode``). ``GET /api/profiles`` gives the same list to the phone app and
 the connector.
 
-Every thread talks to DuckDB through its own cursor (``Hub.cursor()``); writers retry on
-transaction conflicts. Live UI updates go out over Server-Sent Events (``/api/events``).
+Every thread talks to DuckDB through its own cursor (``Hub.cursor()``, a ``hub.db.Conn``:
+it never leaves a result, and so a transaction, open while the thread is idle); writers retry
+on transaction conflicts. The roster loop also watches the WAL's size (``Hub.wal_check``).
+Live UI updates go out over Server-Sent Events (``/api/events``).
 No response or log line ever carries a token or secret: JSON output is scrubbed by key
 name and known secret values are redacted.
 """
@@ -61,6 +63,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from starlette.datastructures import Headers
 from starlette.staticfiles import StaticFiles
 
+from . import db as hubdb
 from . import stamp
 
 log = logging.getLogger("hub.server")
@@ -75,6 +78,11 @@ LOGIN_WINDOW = 600.0            # seconds
 HOOK_MAX_BYTES = 4 * 1024 * 1024
 DRIVE_INTERVAL = 10.0           # seconds between Drive-report passes (hub/drive_reports.py)
 JOBS_INTERVAL = 30.0            # seconds between dispatcher passes (hub/jobs.py)
+# DuckDB checkpoints by itself when the WAL passes 16 MiB. A WAL past this size means it could
+# not (a transaction is being held open somewhere): Hub.wal_check then checkpoints and logs it.
+WAL_CHECKPOINT_BYTES = 64 * 1024 * 1024
+WAL_BLOCKED_WARN_AFTER = 60.0   # seconds a needed checkpoint may stay refused before a warning
+WAL_WARN_GAP = 600.0            # seconds between those warnings
 BYPASS = "bypassPermissions"    # config.json permission_mode: this, or "auto" (the default)
 JOB_STATUSES = ("queued", "starting", "running", "done", "failed", "cancelled")
 JOB_ACTIVE = ("queued", "starting", "running")
@@ -620,8 +628,13 @@ class Hub:
         self.stopping = threading.Event()
         self.started_at = time.time()
         self._local = threading.local()
-        self._cursors: list = []
+        self._cursors: list = []       # (thread, its cursor)
         self._cursor_lock = threading.Lock()
+        self._wal_path: Path | None | bool = None     # False: no WAL file (in-memory DB, a fake)
+        self._wal_warned = float("-inf")
+        self._wal_blocked_at: float | None = None
+        self.wal_status: dict[str, Any] = {"bytes": None, "checkpoints": 0, "last_checkpoint": None,
+                                           "blocked_since": None, "last_error": None}
         self.bus = EventBus()
         self.redactor = Redactor()
         self.redactor.add(getattr(cfg, "api_token", None))
@@ -661,12 +674,25 @@ class Hub:
 
     # ---- db
     def cursor(self):
+        """The calling thread's cursor, a ``hubdb.Conn``: every statement is read to its end
+        when it runs, so an idle thread never holds a result, and with it a transaction, open
+        (that blocks DuckDB's checkpoints and cleanup for everyone; see ``hub.db.Conn``).
+        Cursors of threads that have ended (thread-pool workers come and go) are closed."""
         cur = getattr(self._local, "cur", None)
         if cur is None:
-            cur = self.conn.cursor()
+            cur = hubdb.wrap(self.conn.cursor())
             self._local.cur = cur
             with self._cursor_lock:
-                self._cursors.append(cur)
+                dead = [c for t, c in self._cursors if not t.is_alive()]
+                self._cursors = [(t, c) for t, c in self._cursors if t.is_alive()]
+                self._cursors.append((threading.current_thread(), cur))
+            mine, main = hubdb.raw(cur), hubdb.raw(self.conn)
+            for c in dead:
+                if hubdb.raw(c) is not mine and hubdb.raw(c) is not main:   # (fakes share one object)
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
         return cur
 
     def write(self, fn: Callable, *args, tries: int = 5, **kw):
@@ -680,6 +706,76 @@ class Hub:
                 if i == tries - 1 or not _is_conflict(e):
                     raise
                 time.sleep(0.1 * (i + 1))
+
+    # ---- WAL safety net
+    def _wal_file(self) -> Path | None:
+        if self._wal_path is None:
+            try:
+                row = self.cursor().execute("SELECT path FROM duckdb_databases() "
+                                            "WHERE database_name = current_database()").fetchone()
+                self._wal_path = Path(str(row[0]) + ".wal") if row and row[0] else False
+            except Exception:
+                self._wal_path = False
+        return self._wal_path or None
+
+    def wal_check(self) -> dict | None:
+        """Safety net, every roster tick. DuckDB checkpoints by itself when the WAL passes
+        16 MiB, unless some connection holds a transaction open: then the WAL only grows and
+        every later change stays in memory and spills to the temp folder. So a WAL past
+        WAL_CHECKPOINT_BYTES is checkpointed here, with a log line; if DuckDB refuses for
+        longer than WAL_BLOCKED_WARN_AFTER, a warning says so (at most every WAL_WARN_GAP) and
+        /api/stats shows it. Never FORCE CHECKPOINT: that waits for the holder, which may never
+        let go, and stops every new transaction meanwhile. Returns None when there was nothing
+        to do."""
+        wal = self._wal_file()
+        if wal is None:
+            return None
+        st = self.wal_status
+        try:
+            size = wal.stat().st_size
+        except OSError:
+            size = 0
+        st["bytes"] = size
+        if size < WAL_CHECKPOINT_BYTES:
+            self._wal_blocked_at = None
+            st.update(blocked_since=None, last_error=None)
+            return None
+        cur = self.cursor()
+        err = None
+        for _ in range(3):                  # another thread's commit may be in flight: brief retry
+            try:
+                cur.execute("CHECKPOINT")
+                err = None
+                break
+            except Exception as e:
+                _safe_rollback(cur)
+                err = f"{type(e).__name__}: {self.redactor.text(str(e))[:200]}"
+                if self.stopping.wait(0.2):
+                    break
+        mb = size / 1048576
+        if err is not None:
+            now = time.monotonic()
+            if self._wal_blocked_at is None:
+                self._wal_blocked_at = now
+                st["blocked_since"] = _now_iso()
+            st["last_error"] = err
+            if now - self._wal_blocked_at >= WAL_BLOCKED_WARN_AFTER and now - self._wal_warned >= WAL_WARN_GAP:
+                self._wal_warned = now
+                log.warning("WAL is %.0f MB and CHECKPOINT is blocked since %s (%s): a connection is holding a "
+                            "transaction open, so DuckDB cannot checkpoint or free old row versions; "
+                            "restart the hub if this goes on", mb, st["blocked_since"], err)
+            return {"checkpointed": False, "wal_bytes": size, "error": err}
+        try:
+            after = wal.stat().st_size
+        except OSError:
+            after = 0
+        self._wal_blocked_at = None
+        self._wal_warned = float("-inf")
+        st.update(bytes=after, checkpoints=st["checkpoints"] + 1, last_checkpoint=_now_iso(),
+                  blocked_since=None, last_error=None)
+        log.info("WAL was %.0f MB (DuckDB's own checkpoint had not run): checkpointed, WAL now %.1f MB",
+                 mb, after / 1048576)
+        return {"checkpointed": True, "wal_bytes_before": size, "wal_bytes": after}
 
     # ---- output
     def clean(self, obj: Any) -> Any:
@@ -1009,6 +1105,10 @@ class Hub:
                 self.capacity_tick()
             except Exception as e:
                 log.warning("capacity check failed: %s: %s", type(e).__name__, str(e)[:200])
+            try:
+                self.wal_check()
+            except Exception as e:
+                log.warning("WAL check failed: %s: %s", type(e).__name__, str(e)[:200])
             self.stopping.wait(self.roster_interval)
 
     # ---- Drive reports (hub/drive_reports.py): status files in the Google Drive folder for Duet
@@ -1201,10 +1301,27 @@ class Hub:
             if t.is_alive():
                 alive.append(name)
         if alive:
+            # A statement that outlasts its wait (a long index build, a slow scan) is cancelled:
+            # its thread gets DuckDB's InterruptException, sees `stopping` and ends, so the DB
+            # is still checkpointed and closed below instead of being left to WAL recovery.
+            log.warning("threads still running at shutdown: %s; interrupting their queries", alive)
+            late = [self._threads[n] for n in alive]
+            with self._cursor_lock:
+                held = [c for t, c in self._cursors if t in late]
+            for c in held:
+                try:
+                    c.interrupt()
+                except Exception:
+                    pass
+            deadline = time.monotonic() + 15.0
+            for t in late:
+                t.join(max(0.0, deadline - time.monotonic()))
+            alive = [n for n in alive if self._threads[n].is_alive()]
+        if alive:
             log.warning("threads still running at shutdown: %s; leaving the DB to WAL recovery", alive)
             return
         with self._cursor_lock:
-            for c in self._cursors:
+            for _, c in self._cursors:
                 try:
                     c.close()
                 except Exception:
@@ -1335,6 +1452,10 @@ def _q_stats(hub: Hub, cur, days: int = 14) -> dict:
                            "hooks": dict(hub.hook_status),
                            "drive": dict(hub.drive_status),
                            "jobs": {**hub.jobs_status, "running": hub.runner_alive()},
+                           "db": {"wal_bytes": hub.wal_status["bytes"],
+                                  "wal_checkpoints": hub.wal_status["checkpoints"],
+                                  "wal_last_checkpoint": hub.wal_status["last_checkpoint"],
+                                  "wal_blocked_since": hub.wal_status["blocked_since"]},
                            "counts": {}, "progress": None,
                            "daily": [], "day_list": [], "totals": []}
     tables = _tables(cur)

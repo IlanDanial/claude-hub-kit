@@ -40,6 +40,13 @@ DuckDB allows one writing process, so everything else (hooks, command line, MCP 
 connector) talks to the server over HTTP and never opens the file.
 
 - The database is limited to 1 GB of memory and 2 threads. Timestamps are stored in UTC.
+- Each server thread has its own cursor, and every query is read to its end as it runs
+  (`hub.db.Conn`). DuckDB keeps a result that was not read to the end, and the transaction it
+  reads in, open; an idle connection holding one would stop DuckDB from checkpointing its
+  write-ahead log (`hub.duckdb.wal`), which then grows without end while old row versions fill
+  the memory limit and spill to the `tmp` folder. As a safety net the roster thread checkpoints
+  a WAL past 64 MB itself and logs a warning when DuckDB refuses (see
+  [Troubleshooting](TROUBLESHOOTING.md#the-database-file-keeps-growing-or-the-disk-is-busy)).
 - If the server is down, hooks drop their events without an error, and the command line and the
   MCP tools say that the hub is not running.
 - The data folder is `%USERPROFILE%\.claude-hub` (the `CLAUDE_HUB_DATA_DIR` environment variable
@@ -56,7 +63,7 @@ Background threads in the server:
 | Thread | What it does | How often |
 |---|---|---|
 | hooks | takes hook events off a queue, registers messaging endpoints, records events, makes alerts | as events arrive |
-| roster | refreshes the list of running sessions, sweeps the coordination board, re-reads `config.json`, checks free memory | every 15 s |
+| roster | refreshes the list of running sessions, sweeps the coordination board, re-reads `config.json`, checks free memory and the size of the database's WAL | every 15 s |
 | ingest | reads new transcript lines into the database, then updates the search index | a full pass every 60 s, plus a short pass a few seconds after a hook event |
 | dispatcher | runs the job queue | every 30 s, and at once when a job is queued |
 | Drive reports | writes the report files (when turned on) | checks every 10 s |
@@ -556,7 +563,7 @@ are dropped and known secret values are replaced.
 | `POST /api/alerts` `{title, detail?, kind?, profile?, needs_user?}` | add an alert |
 | `POST /api/alerts/{id}/ack`, `POST /api/alerts/ack-all` | mark as read |
 | `GET /api/digest?since=1h` | the digest (plain text) |
-| `GET /api/stats` | counts, ingest progress, tokens per profile per day |
+| `GET /api/stats` | counts, ingest progress, tokens per profile per day, the WAL's size and checkpoints (`db`) |
 | `GET /api/capacity` | the memory recommendation |
 | `GET /api/board?recent_hours=12&format=text` | the coordination board |
 | `GET /api/tasks`, `POST /api/tasks`, `POST /api/tasks/{id}` | board tasks: list, start, update |

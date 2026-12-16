@@ -280,6 +280,21 @@ session has claimed; `python -m hub jobs --status queued` shows the reason for e
 The first run reads your whole transcript history, which can take a while on a large history.
 `python -m hub status` shows the progress. Search works on what has been read so far.
 
+## The database file keeps growing, or the disk is busy
+
+`hub.duckdb.wal` in the data folder is DuckDB's write-ahead log. DuckDB folds it into
+`hub.duckdb` (a checkpoint) on its own once it passes 16 MB, so it should stay small. If it grows
+to hundreds of MB or more, something is holding a database transaction open: DuckDB can then
+neither checkpoint nor free old row versions, and once those fill its 1 GB memory limit it moves
+them to the `tmp` folder and reads them back on every query, which keeps the disk busy and makes
+the web app slow. Versions of the hub before this was fixed did that after every start.
+
+- The hub checks the WAL every 15 seconds and checkpoints it when it passes 64 MB. `hub.log`
+  says when it did, and warns ("CHECKPOINT is blocked") when DuckDB keeps refusing.
+  `GET /api/stats` shows the same under `db` (`wal_bytes`, `wal_blocked_since`).
+- Restarting the hub ends whatever holds the transaction. On a clean stop the hub checkpoints
+  the WAL and closes the database; on the next start DuckDB replays a WAL that is left over.
+
 ## Still stuck
 
 - `.venv\Scripts\python.exe -m hub.setup status` shows what is installed.

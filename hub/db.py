@@ -9,6 +9,8 @@ Conventions
   index far smaller than a (VARCHAR, VARCHAR) key would over millions of rows. It is
   also the FTS document id.
 - The server is the single writer. Threads must use `conn.cursor()` (one per thread).
+- No connection may sit idle with a result open: see `Conn`. `open_db` returns one, and its
+  cursors are ones too. Never hand a raw `duckdb.connect()` connection to a long-lived thread.
 - What DuckDB writes besides the database stays next to it: its temp files (`tmp`) and the
   extension it downloads for full-text search (`duckdb-extensions`, about 47 MB, once). Never
   <home>\\.duckdb, DuckDB's own default: the hub writes nothing into the home folder.
@@ -403,11 +405,101 @@ def install_fts(conn) -> bool:
         return False
 
 
-def open_db(path=None, read_only: bool = False) -> duckdb.DuckDBPyConnection:
+class Conn:
+    """A DuckDB connection or cursor that never leaves a result open.
+
+    DuckDB 2.0's Python client streams results: after `execute()` the result, and the
+    transaction it reads in, stay open until a fetch returns no rows. `execute(q).fetchone()`
+    (or an `execute()` nobody fetches) therefore keeps that transaction open for as long as
+    the connection sits idle: until its thread's next statement, or forever for the main
+    connection and for the cursor of a thread that has ended. While such a snapshot is open
+    DuckDB cannot clean up any transaction committed after it: those that updated rows, ran
+    DDL or used a sequence keep the checkpoint lock, so the WAL is never checkpointed and only
+    grows, and all of them keep their undo buffers, which fill memory_limit and spill to the
+    temp folder (the WAL can reach gigabytes, and the temp folder is then read and written
+    at hundreds of MB/s).
+
+    So every statement is read to its end inside `execute()`: the rows are kept here and
+    fetchone/fetchmany/fetchall serve them. Outside an explicit BEGIN the transaction is over
+    when `execute()` returns. Everything else (rollback, close, interrupt ...) goes to the
+    wrapped connection. One thread per Conn, like the cursor it wraps."""
+
+    __slots__ = ("_conn", "_rows", "_pos", "description")
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._rows: list = []
+        self._pos = 0
+        self.description = None
+
+    def execute(self, query, parameters=None):
+        self._rows, self._pos, self.description = [], 0, None
+        if parameters is None:
+            self._conn.execute(query)
+        else:
+            self._conn.execute(query, parameters)
+        self.description = getattr(self._conn, "description", None)
+        try:
+            self._rows = self._conn.fetchall() or []    # to the end: closes the result
+        except BaseException:
+            try:                                        # a fetch that failed half way (a value
+                self._conn.abort()                      # that can't be converted, an interrupt)
+            except Exception:                           # must not leave the rest open either:
+                pass                                    # cancel it
+            raise
+        return self
+
+    def fetchone(self):
+        if self._pos >= len(self._rows):
+            return None
+        self._pos += 1
+        return self._rows[self._pos - 1]
+
+    def fetchmany(self, size: int = 1) -> list:
+        rows = self._rows[self._pos:self._pos + max(int(size), 0)]
+        self._pos += len(rows)
+        return rows
+
+    def fetchall(self) -> list:
+        rows = self._rows[self._pos:] if self._pos else self._rows
+        self._rows, self._pos = [], 0
+        return rows
+
+    def cursor(self) -> "Conn":
+        return Conn(self._conn.cursor())
+
+    def close(self) -> None:
+        self._rows, self._pos = [], 0
+        self._conn.close()
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def wrap(conn) -> Conn:
+    """`conn` as a Conn (itself if it already is one)."""
+    return conn if isinstance(conn, Conn) else Conn(conn)
+
+
+def raw(conn):
+    """The DuckDB connection under a Conn (for DuckDB calls that need the real object)."""
+    return conn._conn if isinstance(conn, Conn) else conn
+
+
+def open_db(path=None, read_only: bool = False) -> Conn:
     """Open the hub DB (default: config's db_path), retrying for LOCK_WAIT_S while
     another process holds the file. Applies memory/thread limits, points DuckDB's temp and
     extension folders next to the database (extensions_dir), loads FTS and runs pending
-    migrations (not on a read-only connection)."""
+    migrations (not on a read-only connection). Returns a `Conn`: neither it nor its cursors
+    ever leave a result (and its transaction) open."""
     if path is None:
         from . import config
         path = config.load().db_path
@@ -435,6 +527,7 @@ def open_db(path=None, read_only: bool = False) -> duckdb.DuckDBPyConnection:
             # same file already open in this process with a different config
             conn = duckdb.connect(path, read_only=read_only)
             break
+    conn = Conn(conn)       # before the first query: schema_version() below reads with fetchone
     try:
         _settings(conn, temp_dir, extensions_dir(path))
         load_fts(conn)
